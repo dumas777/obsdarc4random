@@ -1,0 +1,205 @@
+# arc4random-musl: OpenBSD's arc4random(3) for Linux C libraries without
+# it (musl; glibc before 2.36).  Works with BSD make and GNU make.
+#
+#   make              libarc4random.a, libarc4random.so
+#   make test         build and run the tests
+#   make gnu-test     clean, then the tests built only with GNU: gcc,
+#                     ld.bfd, ar, nm
+#   make llvm-test    clean, then the tests built only with LLVM: clang,
+#                     ld.lld, llvm-ar, llvm-nm
+#   (both toolchains are supported equally; CC, AR, NM, LDFLAGS override)
+#   make sanitize     the tests under ASan+UBSan (glibc; not musl)
+#   make fuzz         differential fuzzer, built-in driver, FUZZ_SECS
+#                     (musl: FUZZ_SAN="-fsanitize=undefined
+#                      -fsanitize-trap=undefined", it has no ASan)
+#   make tsan         the thread and fork tests under TSan (gcc or clang)
+#   make fuzz-libfuzzer CC=clang     coverage-guided, ASan+UBSan
+#   make fuzz-msan CC=clang          coverage-guided, MemorySanitizer
+#                     (clang only: gcc has neither libFuzzer nor MSan)
+#   make install      PREFIX=/usr/local, DESTDIR supported
+#   make clean
+
+CC ?=		cc
+AR ?=		ar
+NM ?=		nm
+CFLAGS ?=	-O2 -g
+PREFIX ?=	/usr/local
+SOVERSION =	0
+
+A4_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -Wall -Icompat
+LIBS =		-lpthread
+
+SRCS =		arc4random_port.c compat/arc4random.h include/arc4random.h \
+		upstream/arc4random.c upstream/arc4random_uniform.c \
+		upstream/chacha_private.h
+
+all: libarc4random.a libarc4random.so
+
+arc4random.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(A4_CFLAGS) -c arc4random_port.c -o $@
+
+libarc4random.a: arc4random.o
+	rm -f $@
+	$(AR) rcs $@ arc4random.o
+
+libarc4random.so.$(SOVERSION): arc4random.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -shared \
+	    -Wl,-soname,libarc4random.so.$(SOVERSION) -o $@ arc4random.o $(LIBS)
+
+libarc4random.so: libarc4random.so.$(SOVERSION)
+	ln -sf libarc4random.so.$(SOVERSION) $@
+
+# --- tests ---------------------------------------------------------------
+#
+# The suite links the library statically, built with getentropy renamed so
+# the tests can count reseeds and make it fail; the _nowipe copy forces the
+# fork detection used on kernels without MADV_WIPEONFORK.
+
+TEST_DEFS =	-Dgetentropy=arc4test_getentropy
+
+tests/port.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(A4_CFLAGS) $(TEST_DEFS) \
+	    -c arc4random_port.c -o $@
+
+tests/port_nowipe.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(A4_CFLAGS) $(TEST_DEFS) \
+	    -DARC4RANDOM_NO_WIPEONFORK -c arc4random_port.c -o $@
+
+tests/arc4random_test: tests/arc4random_test.c tests/port.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall -o $@ tests/arc4random_test.c tests/port.o $(LIBS)
+
+tests/arc4random_test_nowipe: tests/arc4random_test.c tests/port_nowipe.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall -DARC4RANDOM_NO_WIPEONFORK -o $@ \
+	    tests/arc4random_test.c tests/port_nowipe.o $(LIBS)
+
+tests/link_test: tests/link_test.c libarc4random.so
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall -Iinclude -o $@ tests/link_test.c \
+	    -L. -larc4random -ldl
+
+# The differential fuzzer (tests/fuzz_model.c), unsanitised, for a short
+# run and the regression replays in "make test".
+FUZZ_DEFS =	-Dgetentropy=arc4fuzz_getentropy
+
+tests/port_fuzz.o: $(SRCS)
+	$(CC) $(CFLAGS) $(CPPFLAGS) $(A4_CFLAGS) $(FUZZ_DEFS) \
+	    -c arc4random_port.c -o $@
+
+tests/fuzz_model: tests/fuzz_model.c tests/port_fuzz.o
+	$(CC) $(CFLAGS) $(LDFLAGS) -Wall -o $@ tests/fuzz_model.c tests/port_fuzz.o $(LIBS)
+
+TESTS =		tests/arc4random_test tests/arc4random_test_nowipe \
+		tests/link_test tests/fuzz_model
+
+test: all $(TESTS)
+	@rc=0; \
+	./tests/arc4random_test || rc=1; \
+	ARC4TEST_LABEL="nowipe: " ./tests/arc4random_test_nowipe || rc=1; \
+	LD_LIBRARY_PATH=. ./tests/link_test || rc=1; \
+	NM="$(NM)" sh tests/check_exports.sh libarc4random.so || rc=1; \
+	./tests/fuzz_model -t 3 >/dev/null 2>&1 || { \
+	    echo "fuzz_model               FAIL"; rc=1; }; \
+	set -- tests/regressions/*.bin; \
+	if [ -e "$$1" ]; then ./tests/fuzz_model "$$@" || rc=1; fi; \
+	exit $$rc
+
+SAN =		-fsanitize=address,undefined -fno-sanitize-recover=all \
+		-fno-omit-frame-pointer
+
+tests/arc4random_test_san: tests/arc4random_test.c $(SRCS)
+	$(CC) -O1 -g $(SAN) $(CPPFLAGS) $(A4_CFLAGS) $(TEST_DEFS) \
+	    -c arc4random_port.c -o tests/port_san.o
+	$(CC) -O1 -g $(SAN) $(LDFLAGS) -Wall -o $@ tests/arc4random_test.c \
+	    tests/port_san.o $(LIBS)
+
+sanitize: tests/arc4random_test_san
+	ARC4TEST_LABEL="asan: " ./tests/arc4random_test_san
+
+gnu-test:
+	$(MAKE) clean
+	$(MAKE) test CC=gcc AR=ar NM=nm LDFLAGS="$(LDFLAGS) -fuse-ld=bfd"
+
+llvm-test:
+	$(MAKE) clean
+	$(MAKE) test CC=clang AR=llvm-ar NM=llvm-nm LDFLAGS="$(LDFLAGS) -fuse-ld=lld"
+
+# --- fuzzing -------------------------------------------------------------
+#
+# A failing input from "make fuzz" is saved as tests/fuzz-crash.bin; replay
+# it with ./tests/fuzz_model_san tests/fuzz-crash.bin.  Inputs that ever
+# found a bug go into tests/regressions/, which "make test" replays.
+
+FUZZ_SECS =	60
+FUZZ_SAN =	-fsanitize=address,undefined -fno-sanitize-recover=all
+FUZZ_FLAGS =	-O1 -g -fno-omit-frame-pointer
+
+tests/fuzz_model_san: tests/fuzz_model.c $(SRCS)
+	$(CC) $(FUZZ_FLAGS) $(FUZZ_SAN) $(CPPFLAGS) $(A4_CFLAGS) $(FUZZ_DEFS) \
+	    -c arc4random_port.c -o tests/port_fuzz_san.o
+	$(CC) $(FUZZ_FLAGS) $(FUZZ_SAN) $(LDFLAGS) -Wall -o $@ tests/fuzz_model.c \
+	    tests/port_fuzz_san.o $(LIBS)
+
+fuzz: tests/fuzz_model_san
+	./tests/fuzz_model_san -t $(FUZZ_SECS) -o tests/fuzz-crash.bin
+
+tests/fuzz_model_libfuzzer: tests/fuzz_model.c $(SRCS)
+	$(CC) $(FUZZ_FLAGS) -fsanitize=fuzzer-no-link,address,undefined \
+	    -fno-sanitize-recover=all $(CPPFLAGS) $(A4_CFLAGS) $(FUZZ_DEFS) \
+	    -c arc4random_port.c -o tests/port_fuzz_lf.o
+	$(CC) $(FUZZ_FLAGS) -fsanitize=fuzzer,address,undefined \
+	    -fno-sanitize-recover=all -Wall -DA4_LIBFUZZER -o $@ \
+	    tests/fuzz_model.c tests/port_fuzz_lf.o $(LIBS)
+
+fuzz-libfuzzer: tests/fuzz_model_libfuzzer
+	mkdir -p tests/corpus tests/lf-crashes
+	./tests/fuzz_model_libfuzzer -max_total_time=$(FUZZ_SECS) \
+	    -max_len=4096 -rss_limit_mb=4096 \
+	    -artifact_prefix=tests/lf-crashes/ tests/corpus
+
+tests/fuzz_model_msan: tests/fuzz_model.c $(SRCS)
+	$(CC) $(FUZZ_FLAGS) -fsanitize=fuzzer-no-link,memory \
+	    -fsanitize-memory-track-origins $(CPPFLAGS) $(A4_CFLAGS) \
+	    $(FUZZ_DEFS) -c arc4random_port.c -o tests/port_fuzz_msan.o
+	$(CC) $(FUZZ_FLAGS) -fsanitize=fuzzer,memory \
+	    -fsanitize-memory-track-origins -Wall -DA4_LIBFUZZER -o $@ \
+	    tests/fuzz_model.c tests/port_fuzz_msan.o $(LIBS)
+
+fuzz-msan: tests/fuzz_model_msan
+	mkdir -p tests/corpus tests/lf-crashes
+	./tests/fuzz_model_msan -max_total_time=$(FUZZ_SECS) -max_len=4096 \
+	    -artifact_prefix=tests/lf-crashes/ tests/corpus
+
+# Data races: the suite (its thread and fork tests) under ThreadSanitizer.
+tests/arc4random_test_tsan: tests/arc4random_test.c $(SRCS)
+	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(A4_CFLAGS) $(TEST_DEFS) \
+	    -c arc4random_port.c -o tests/port_tsan.o
+	$(CC) -O1 -g -fsanitize=thread $(LDFLAGS) -Wall -o $@ tests/arc4random_test.c \
+	    tests/port_tsan.o $(LIBS)
+
+tsan: tests/arc4random_test_tsan
+	ARC4TEST_LABEL="tsan: " ./tests/arc4random_test_tsan
+
+# --- install -------------------------------------------------------------
+
+install: all
+	mkdir -p $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib \
+	    $(DESTDIR)$(PREFIX)/share/man/man3
+	cp include/arc4random.h $(DESTDIR)$(PREFIX)/include/
+	cp libarc4random.a libarc4random.so.$(SOVERSION) \
+	    $(DESTDIR)$(PREFIX)/lib/
+	ln -sf libarc4random.so.$(SOVERSION) \
+	    $(DESTDIR)$(PREFIX)/lib/libarc4random.so
+	cp upstream/arc4random.3 $(DESTDIR)$(PREFIX)/share/man/man3/
+	for f in arc4random_buf arc4random_uniform; do \
+	    echo ".so man3/arc4random.3" > \
+	        $(DESTDIR)$(PREFIX)/share/man/man3/$$f.3; \
+	done
+
+clean:
+	rm -f arc4random.o libarc4random.a libarc4random.so \
+	    libarc4random.so.$(SOVERSION) tests/*.o $(TESTS) \
+	    tests/arc4random_test_san tests/arc4random_test_tsan \
+	    tests/fuzz_model_san tests/fuzz_model_libfuzzer \
+	    tests/fuzz_model_msan
+
+.PHONY: all test gnu-test llvm-test sanitize fuzz fuzz-libfuzzer fuzz-msan tsan \
+		install clean

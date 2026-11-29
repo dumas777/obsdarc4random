@@ -1,0 +1,767 @@
+/*
+ * Test suite for the Linux port of OpenBSD's arc4random.
+ *
+ *   ./arc4random_test            run every test, each in a fresh child
+ *   ./arc4random_test <name>     run one test in this process
+ *   ./arc4random_test -l         list the tests
+ *
+ * It links a copy of the library built with getentropy renamed to
+ * arc4test_getentropy (defined below), so the tests can count reseeds and
+ * make the entropy source fail.  The same file is also linked against a
+ * copy built with -DARC4RANDOM_NO_WIPEONFORK, which forces the fallback
+ * fork detection that kernels without MADV_WIPEONFORK (before 4.14) use.
+ */
+#define _GNU_SOURCE
+#include <sys/types.h>
+#include <sys/mman.h>
+#include <sys/syscall.h>
+#include <sys/wait.h>
+#include <errno.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+#include "../include/arc4random.h"
+
+#define KEYSTREAM_ONLY
+#include "../upstream/chacha_private.h"
+
+#ifndef MADV_WIPEONFORK
+#define MADV_WIPEONFORK	18
+#endif
+
+#define TIMEOUT_SECS	60
+
+/* in the library (hidden; reachable because we link it statically) */
+int	arc4random_port_wipeonfork(void);
+const void *arc4random_port_rsx(size_t *);
+void	*arc4random_port_set_rsx(void *);
+
+/* upstream/arc4random.c's struct _rsx, for the white-box tests */
+struct rsx_view {
+	chacha_ctx	chacha;
+	unsigned char	buf[16 * 64];
+};
+
+#define CHECK(cond) do {						\
+	if (!(cond)) {							\
+		fprintf(stderr, "CHECK failed %s:%d: %s\n",		\
+		    __FILE__, __LINE__, #cond);				\
+		exit(1);						\
+	}								\
+} while (0)
+
+static const struct rsx_view *
+rsx_view(void)
+{
+	size_t len;
+	const void *p = arc4random_port_rsx(&len);
+
+	CHECK(p != NULL && len == sizeof(struct rsx_view));
+	return p;
+}
+
+/* ------------------------------------------------------------------ */
+/* The library's entropy source                                       */
+/* ------------------------------------------------------------------ */
+
+/*
+ * volatile: glibc 2.36+ declares arc4random*() leaf functions (__THROW),
+ * which lets the compiler assume a call never changes this file's statics
+ * and keep the counter in a register across it.
+ */
+static volatile unsigned entropy_calls;
+static volatile int entropy_fail;
+
+int
+arc4test_getentropy(void *buf, size_t len)
+{
+	entropy_calls++;
+	if (entropy_fail) {
+		errno = EIO;
+		return -1;
+	}
+	return getentropy(buf, len);
+}
+
+/* ------------------------------------------------------------------ */
+/* Helpers                                                            */
+/* ------------------------------------------------------------------ */
+
+static void
+unhex(const char *s, unsigned char *out, size_t n)
+{
+	size_t i;
+	unsigned v;
+
+	for (i = 0; i < n; i++) {
+		CHECK(sscanf(s + 2 * i, "%2x", &v) == 1);
+		out[i] = (unsigned char)v;
+	}
+}
+
+static int
+all_bytes(const unsigned char *p, size_t n, unsigned char c)
+{
+	size_t i;
+
+	for (i = 0; i < n; i++)
+		if (p[i] != c)
+			return 0;
+	return 1;
+}
+
+static void
+write_all(int fd, const void *buf, size_t n)
+{
+	const char *p = buf;
+	ssize_t w;
+
+	while (n > 0) {
+		w = write(fd, p, n);
+		if (w < 0 && errno == EINTR)
+			continue;
+		CHECK(w > 0);
+		p += w;
+		n -= (size_t)w;
+	}
+}
+
+static void
+read_all(int fd, void *buf, size_t n)
+{
+	char *p = buf;
+	ssize_t r;
+
+	while (n > 0) {
+		r = read(fd, p, n);
+		if (r < 0 && errno == EINTR)
+			continue;
+		CHECK(r > 0);
+		p += r;
+		n -= (size_t)r;
+	}
+}
+
+/* What a child reports about its first draw after fork. */
+struct child_report {
+	unsigned char	bytes[32];
+	unsigned	reseeds;	/* getentropy calls for that draw */
+};
+
+static void
+child_draw(int fd)
+{
+	struct child_report r;
+	unsigned before = entropy_calls;
+
+	arc4random_buf(r.bytes, sizeof(r.bytes));
+	r.reseeds = entropy_calls - before;
+	write_all(fd, &r, sizeof(r));
+	_exit(0);
+}
+
+static void
+wait_ok(pid_t pid)
+{
+	int st;
+
+	CHECK(waitpid(pid, &st, 0) == pid);
+	CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0);
+}
+
+/* fork(2) as libc does it, or a raw clone that skips pthread_atfork */
+static pid_t
+raw_fork(void)
+{
+	return (pid_t)syscall(SYS_clone, SIGCHLD, 0, 0, 0, 0);
+}
+
+static void
+check_fork_divergence(pid_t (*forker)(void))
+{
+	unsigned char mine[32], warm[4];
+	struct child_report r;
+	int fds[2];
+	pid_t pid;
+
+	arc4random_buf(warm, sizeof(warm));	/* state exists before fork */
+	CHECK(pipe(fds) == 0);
+	pid = forker();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		close(fds[0]);
+		child_draw(fds[1]);
+	}
+	close(fds[1]);
+	arc4random_buf(mine, sizeof(mine));
+	read_all(fds[0], &r, sizeof(r));
+	close(fds[0]);
+	wait_ok(pid);
+	/* the child reseeded from the kernel instead of reusing our stream */
+	CHECK(r.reseeds >= 1);
+	CHECK(memcmp(mine, r.bytes, sizeof(mine)) != 0);
+}
+
+/* ------------------------------------------------------------------ */
+/* Tests                                                              */
+/* ------------------------------------------------------------------ */
+
+/* The unmodified upstream ChaCha against reference keystreams. */
+static void
+t_chacha_kat(void)
+{
+	static const struct {
+		const char *key, *iv, *stream;
+	} kat[] = {
+		{ "0000000000000000000000000000000000000000000000000000000000000000",
+		  "0000000000000000",
+		  "76b8e0ada0f13d90405d6ae55386bd28bdd219b8a08ded1aa836efcc8b770dc7"
+		  "da41597c5157488d7724e03fb8d84a376a43b8f41518a11cc387b669b2ee6586" },
+		{ "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20",
+		  "65666768696a6b6c",
+		  "e50c865012eaddec5e2ba010a5ad80311f6d64f46116a1cd17e1b556703b90c5"
+		  "aeee2147be1ef01b305b5cf880b706633ae64d9985ffabdfa13a13dcb7c478c1"
+		  "4bb249d48f66d294fad1cc3ed081909aceb5ebe839659568e3e60f2340fe674a"
+		  "bb1c4af7e27377fa58f14b96b2dd1c3553b366924a6c041816764912ef736820" },
+	};
+	unsigned char key[32], iv[8], want[128], got[128];
+	chacha_ctx ctx;
+	size_t i, n;
+
+	for (i = 0; i < sizeof(kat) / sizeof(kat[0]); i++) {
+		n = strlen(kat[i].stream) / 2;
+		unhex(kat[i].key, key, sizeof(key));
+		unhex(kat[i].iv, iv, sizeof(iv));
+		unhex(kat[i].stream, want, n);
+		memset(got, 0, sizeof(got));
+		chacha_keysetup(&ctx, key, 256);
+		chacha_ivsetup(&ctx, iv);
+		chacha_encrypt_bytes(&ctx, got, got, (u32)n);
+		CHECK(memcmp(got, want, n) == 0);
+	}
+}
+
+/* Every length fills exactly the buffer, with fresh bytes each time. */
+static void
+t_buf_lengths(void)
+{
+	static const size_t lens[] = { 0, 1, 3, 4, 5, 39, 40, 41, 63, 64, 65,
+	    983, 984, 985, 1023, 1024, 1025, 4096, 40000, 3 * 1024 * 1024 };
+	size_t i, n;
+
+	for (i = 0; i < sizeof(lens) / sizeof(lens[0]); i++) {
+		unsigned char *a, *b;
+
+		n = lens[i];
+		CHECK((a = malloc(n + 32)) != NULL);
+		CHECK((b = malloc(n + 32)) != NULL);
+		memset(a, 0xa5, n + 32);
+		memset(b, 0xa5, n + 32);
+		arc4random_buf(a + 16, n);
+		arc4random_buf(b + 16, n);
+		/* guard bytes either side untouched */
+		CHECK(all_bytes(a, 16, 0xa5) && all_bytes(a + 16 + n, 16, 0xa5));
+		CHECK(all_bytes(b, 16, 0xa5) && all_bytes(b + 16 + n, 16, 0xa5));
+		if (n >= 8) {
+			CHECK(memcmp(a + 16, b + 16, n) != 0);
+			CHECK(!all_bytes(a + 16, n, 0xa5));
+			CHECK(!all_bytes(a + 16, n, 0));
+		}
+		free(a);
+		free(b);
+	}
+}
+
+/*
+ * Backtracking resistance, part 1: bytes handed out are erased from the
+ * keystream buffer, so a later memory disclosure cannot reveal them.
+ */
+static void
+t_no_leftover_output(void)
+{
+	unsigned char out[24];
+	uint32_t v;
+	int i;
+
+	for (i = 0; i < 100; i++) {
+		arc4random_buf(out, sizeof(out));
+		CHECK(memmem(rsx_view()->buf, sizeof(rsx_view()->buf), out,
+		    sizeof(out)) == NULL);
+	}
+	for (i = 0; i < 100; i++) {
+		unsigned char four[8];
+
+		v = arc4random();
+		memcpy(four, &v, 4);
+		v = arc4random();
+		memcpy(four + 4, &v, 4);
+		CHECK(memmem(rsx_view()->buf, sizeof(rsx_view()->buf), four,
+		    sizeof(four)) == NULL);
+	}
+}
+
+/*
+ * Backtracking resistance, part 2: every refill of the keystream buffer
+ * also replaces the ChaCha key, so the current state cannot regenerate
+ * earlier output.
+ */
+static void
+t_rekey_each_block(void)
+{
+	unsigned char out[16 * 64];
+	u32 key[8];
+	int i;
+
+	(void)arc4random();
+	for (i = 0; i < 20; i++) {
+		memcpy(key, &rsx_view()->chacha.input[4], sizeof(key));
+		arc4random_buf(out, sizeof(out));	/* >= one refill */
+		CHECK(memcmp(key, &rsx_view()->chacha.input[4],
+		    sizeof(key)) != 0);
+	}
+}
+
+/* Each bit of arc4random() is set about half the time. */
+static void
+t_u32_bits(void)
+{
+	unsigned count[32] = { 0 };
+	const unsigned n = 100000;
+	unsigned i, b;
+	uint32_t v, prev = 0;
+	unsigned repeats = 0;
+
+	for (i = 0; i < n; i++) {
+		v = arc4random();
+		if (i > 0 && v == prev)
+			repeats++;
+		prev = v;
+		for (b = 0; b < 32; b++)
+			count[b] += (v >> b) & 1;
+	}
+	CHECK(repeats < 3);
+	for (b = 0; b < 32; b++)
+		CHECK(count[b] > n * 45 / 100 && count[b] < n * 55 / 100);
+}
+
+static void
+t_uniform_small(void)
+{
+	unsigned count[3] = { 0 };
+	const unsigned n = 60000;
+	unsigned i;
+
+	CHECK(arc4random_uniform(0) == 0);
+	CHECK(arc4random_uniform(1) == 0);
+	for (i = 0; i < 1000; i++) {
+		CHECK(arc4random_uniform(2) < 2);
+		CHECK(arc4random_uniform(7) < 7);
+		CHECK(arc4random_uniform(0x80000001u) < 0x80000001u);
+		CHECK(arc4random_uniform(UINT32_MAX) < UINT32_MAX);
+	}
+	for (i = 0; i < n; i++)
+		count[arc4random_uniform(3)]++;
+	for (i = 0; i < 3; i++)
+		CHECK(count[i] > n * 30 / 100 && count[i] < n * 36 / 100);
+}
+
+/*
+ * No modulo bias.  With bound b = 2/3 of 2^32, plain "r % b" lands in the
+ * lower half of [0, b) two times in three; rejection sampling gives one in
+ * two.
+ */
+static void
+t_uniform_bias(void)
+{
+	const uint32_t b = 0xaaaaaaabu;
+	const unsigned n = 100000;
+	unsigned i, low = 0;
+
+	for (i = 0; i < n; i++)
+		if (arc4random_uniform(b) < b / 2)
+			low++;
+	CHECK(low > n * 46 / 100 && low < n * 54 / 100);
+}
+
+/*
+ * Reseeding: the key comes from getentropy again after 1-2 MiB of output
+ * (REKEY_BASE plus a random fuzz), so 8 MiB costs about 4 to 9 calls.
+ */
+static void
+t_reseed_interval(void)
+{
+	static unsigned char buf[64 * 1024];
+	unsigned before, calls, i;
+
+	arc4random_buf(buf, 1);
+	CHECK(entropy_calls == 1);		/* the first use seeds */
+	before = entropy_calls;
+	for (i = 0; i < 8 * 1024 * 1024 / sizeof(buf); i++)
+		arc4random_buf(buf, sizeof(buf));
+	calls = entropy_calls - before;
+	CHECK(calls >= 4 && calls <= 9);
+
+	/* small draws count towards the interval too */
+	before = entropy_calls;
+	for (i = 0; i < 4 * 1024 * 1024 / 4; i++)
+		(void)arc4random();
+	calls = entropy_calls - before;
+	CHECK(calls >= 2 && calls <= 5);
+}
+
+/* A fork child reseeds instead of repeating the parent's stream. */
+static void
+t_fork(void)
+{
+	check_fork_divergence(fork);
+}
+
+/* Even a fork that bypasses pthread_atfork (a raw clone syscall). */
+static void
+t_fork_raw(void)
+{
+	check_fork_divergence(raw_fork);
+}
+
+/* A grandchild reseeds too, and so do siblings, each differently. */
+static void
+t_fork_nested(void)
+{
+	unsigned char a[32], b[32];
+	struct child_report r;
+	int fds[2];
+	pid_t pid;
+
+	arc4random_buf(a, sizeof(a));
+	CHECK(pipe(fds) == 0);
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		pid_t gc;
+
+		arc4random_buf(b, sizeof(b));	/* child: stir, then fork */
+		gc = fork();
+		CHECK(gc >= 0);
+		if (gc == 0)
+			child_draw(fds[1]);
+		wait_ok(gc);
+		arc4random_buf(b, sizeof(b));
+		write_all(fds[1], b, sizeof(b));
+		_exit(0);
+	}
+	close(fds[1]);
+	read_all(fds[0], &r, sizeof(r));
+	read_all(fds[0], b, sizeof(b));
+	wait_ok(pid);
+	CHECK(r.reseeds >= 1);
+	CHECK(memcmp(r.bytes, b, sizeof(b)) != 0);
+}
+
+/* Threads share one generator without handing out the same bytes twice. */
+#define NTHREADS	8
+#define PER_THREAD	4096
+
+static unsigned char draws[NTHREADS * PER_THREAD][16];
+
+static void *
+draw_thread(void *arg)
+{
+	size_t t = (size_t)arg, i;
+
+	for (i = 0; i < PER_THREAD; i++) {
+		if (i % 2)
+			arc4random_buf(draws[t * PER_THREAD + i], 16);
+		else {
+			uint32_t v[4] = { arc4random(), arc4random(),
+			    arc4random(), arc4random() };
+
+			memcpy(draws[t * PER_THREAD + i], v, 16);
+		}
+	}
+	return NULL;
+}
+
+static int
+cmp16(const void *a, const void *b)
+{
+	return memcmp(a, b, 16);
+}
+
+static void
+t_threads(void)
+{
+	pthread_t th[NTHREADS];
+	size_t i;
+
+	for (i = 0; i < NTHREADS; i++)
+		CHECK(pthread_create(&th[i], NULL, draw_thread,
+		    (void *)i) == 0);
+	for (i = 0; i < NTHREADS; i++)
+		CHECK(pthread_join(th[i], NULL) == 0);
+	qsort(draws, NTHREADS * PER_THREAD, 16, cmp16);
+	for (i = 1; i < NTHREADS * PER_THREAD; i++)
+		CHECK(memcmp(draws[i - 1], draws[i], 16) != 0);
+}
+
+/*
+ * fork() while other threads are inside arc4random must not leave the
+ * child with a lock held by a thread that no longer exists.
+ */
+static atomic_int stop_spinning;
+
+static void *
+spin_thread(void *arg)
+{
+	unsigned char buf[2048];
+
+	(void)arg;
+	while (!atomic_load(&stop_spinning))
+		arc4random_buf(buf, sizeof(buf));
+	return NULL;
+}
+
+static void
+t_fork_threads(void)
+{
+	pthread_t th[4];
+	int i, st;
+
+	for (i = 0; i < 4; i++)
+		CHECK(pthread_create(&th[i], NULL, spin_thread, NULL) == 0);
+	for (i = 0; i < 200; i++) {
+		pid_t pid = fork();
+
+		CHECK(pid >= 0);
+		if (pid == 0) {
+			unsigned char b[64];
+
+			alarm(5);		/* a deadlock dies of SIGALRM */
+			arc4random_buf(b, sizeof(b));
+			(void)arc4random_uniform(1000);
+			_exit(0);
+		}
+		CHECK(waitpid(pid, &st, 0) == pid);
+		if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+			fprintf(stderr, "child %d: status %#x\n", i, st);
+			exit(1);
+		}
+	}
+	atomic_store(&stop_spinning, 1);
+	for (i = 0; i < 4; i++)
+		CHECK(pthread_join(th[i], NULL) == 0);
+}
+
+/*
+ * Fork detection mode: the state is wiped by the kernel in fork children
+ * (MADV_WIPEONFORK, like OpenBSD's MAP_INHERIT_ZERO) whenever the kernel
+ * supports it, and only the fallback build does without.
+ */
+#ifndef ARC4RANDOM_NO_WIPEONFORK
+static int
+kernel_has_wipeonfork(void)
+{
+	long pg = sysconf(_SC_PAGESIZE);
+	void *p = mmap(NULL, (size_t)pg, PROT_READ | PROT_WRITE,
+	    MAP_ANON | MAP_PRIVATE, -1, 0);
+	int ok;
+
+	CHECK(p != MAP_FAILED);
+	ok = madvise(p, (size_t)pg, MADV_WIPEONFORK) == 0;
+	munmap(p, (size_t)pg);
+	return ok;
+}
+#endif
+
+static void
+t_mode(void)
+{
+	CHECK(arc4random_port_wipeonfork() == -1);	/* nothing yet */
+	(void)arc4random();
+#ifdef ARC4RANDOM_NO_WIPEONFORK
+	CHECK(arc4random_port_wipeonfork() == 0);
+#else
+	CHECK(arc4random_port_wipeonfork() == kernel_has_wipeonfork());
+#endif
+}
+
+/*
+ * A4 FIX (#1): a fork child can see the state half set up, if another
+ * thread was in its first arc4random call when this one forked: rs
+ * already set, rsx still NULL (nothing orders the two stores, neither the
+ * compiler nor an aarch64 CPU).  The child must not crash on that.
+ */
+static void
+t_fork_torn_init(void)
+{
+	unsigned char b[32];
+	void *saved;
+	pid_t pid;
+	int st;
+
+	(void)arc4random();
+	saved = arc4random_port_set_rsx(NULL);	/* what the child sees */
+	pid = fork();
+	if (pid == 0) {
+		unsigned before = entropy_calls;
+
+		arc4random_buf(b, sizeof(b));
+		CHECK(entropy_calls > before);
+		CHECK(arc4random_port_rsx(&(size_t){ 0 }) != NULL);
+		_exit(0);
+	}
+	arc4random_port_set_rsx(saved);
+	CHECK(pid > 0);
+	CHECK(waitpid(pid, &st, 0) == pid);
+	if (!WIFEXITED(st) || WEXITSTATUS(st) != 0) {
+		fprintf(stderr, "child status %#x\n", st);
+		exit(1);
+	}
+	arc4random_buf(b, sizeof(b));		/* parent unaffected */
+}
+
+/*
+ * The flags of the mapping holding the generator state, from
+ * /proc/self/smaps: "dd" = MADV_DONTDUMP, "wf" = MADV_WIPEONFORK.
+ */
+static int
+state_has_vmflag(const char *flag)
+{
+	uintptr_t addr = (uintptr_t)rsx_view(), lo, hi;
+	char line[512];
+	int in = 0, found = -1;
+	FILE *f = fopen("/proc/self/smaps", "r");
+
+	CHECK(f != NULL);
+	while (fgets(line, sizeof(line), f) != NULL) {
+		if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2 &&
+		    strchr(line, '-') < strchr(line, ' ')) {
+			in = addr >= lo && addr < hi;
+			continue;
+		}
+		if (in && strncmp(line, "VmFlags:", 8) == 0) {
+			char want[8];
+
+			snprintf(want, sizeof(want), " %s", flag);
+			found = strstr(line, want) != NULL;
+			break;
+		}
+	}
+	fclose(f);
+	CHECK(found != -1);			/* the mapping was found */
+	return found;
+}
+
+/*
+ * A4 FIX (#2), hardening: the key is left out of core dumps, so a dump
+ * cannot predict what a still-running copy of the program draws next.
+ */
+static void
+t_not_in_core_dumps(void)
+{
+	(void)arc4random();
+	CHECK(state_has_vmflag("dd"));
+#ifndef ARC4RANDOM_NO_WIPEONFORK
+	if (kernel_has_wipeonfork())
+		CHECK(state_has_vmflag("wf"));
+#else
+	CHECK(!state_has_vmflag("wf"));
+#endif
+}
+
+/* No entropy, no numbers: upstream kills the process with SIGKILL. */
+static void
+t_entropy_fail(void)
+{
+	entropy_fail = 1;
+	(void)arc4random();
+	fprintf(stderr, "arc4random returned without entropy\n");
+	exit(1);
+}
+
+/* ------------------------------------------------------------------ */
+/* Runner                                                             */
+/* ------------------------------------------------------------------ */
+
+static const struct test {
+	const char	*name;
+	void		(*fn)(void);
+	int		signal;		/* expected fatal signal, 0 = exit 0 */
+} tests[] = {
+	{ "chacha_kat",		t_chacha_kat,		0 },
+	{ "buf_lengths",	t_buf_lengths,		0 },
+	{ "u32_bits",		t_u32_bits,		0 },
+	{ "no_leftover_output",	t_no_leftover_output,	0 },
+	{ "rekey_each_block",	t_rekey_each_block,	0 },
+	{ "uniform_small",	t_uniform_small,	0 },
+	{ "uniform_bias",	t_uniform_bias,		0 },
+	{ "reseed_interval",	t_reseed_interval,	0 },
+	{ "fork",		t_fork,			0 },
+	{ "fork_raw",		t_fork_raw,		0 },
+	{ "fork_nested",	t_fork_nested,		0 },
+	{ "threads",		t_threads,		0 },
+	{ "fork_threads",	t_fork_threads,		0 },
+	{ "mode",		t_mode,			0 },
+	{ "fork_torn_init",	t_fork_torn_init,	0 },
+	{ "not_in_core_dumps",	t_not_in_core_dumps,	0 },
+	{ "entropy_fail",	t_entropy_fail,		SIGKILL },
+};
+#define NTESTS	(sizeof(tests) / sizeof(tests[0]))
+
+static int
+run(const struct test *t, const char *self)
+{
+	int st;
+	pid_t pid;
+
+	pid = fork();
+	if (pid < 0)
+		return 0;
+	if (pid == 0) {
+		alarm(TIMEOUT_SECS);
+		execl(self, self, t->name, (char *)NULL);
+		_exit(127);
+	}
+	if (waitpid(pid, &st, 0) != pid)
+		return 0;
+	if (t->signal == 0)
+		return WIFEXITED(st) && WEXITSTATUS(st) == 0;
+	return WIFSIGNALED(st) && WTERMSIG(st) == t->signal;
+}
+
+int
+main(int argc, char *argv[])
+{
+	const char *label = getenv("ARC4TEST_LABEL");
+	size_t i;
+	int failures = 0;
+
+	if (argc == 2 && strcmp(argv[1], "-l") == 0) {
+		for (i = 0; i < NTESTS; i++)
+			puts(tests[i].name);
+		return 0;
+	}
+	if (argc == 2) {
+		for (i = 0; i < NTESTS; i++)
+			if (strcmp(argv[1], tests[i].name) == 0) {
+				tests[i].fn();
+				return 0;
+			}
+		fprintf(stderr, "no test %s\n", argv[1]);
+		return 2;
+	}
+	for (i = 0; i < NTESTS; i++) {
+		int ok = run(&tests[i], "/proc/self/exe");
+
+		printf("%s%-24s %s\n", label ? label : "", tests[i].name,
+		    ok ? "ok" : "FAIL");
+		if (!ok)
+			failures++;
+	}
+	return failures != 0;
+}

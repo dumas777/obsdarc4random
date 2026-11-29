@@ -1,0 +1,17 @@
+*.o
+*.a
+*.so
+*.so.*
+/tests/arc4random_test
+/tests/arc4random_test_nowipe
+/tests/arc4random_test_san
+/tests/link_test
+/tests/arc4random_test_tsan
+/tests/fuzz_model
+/tests/fuzz_model_san
+/tests/fuzz_model_libfuzzer
+/tests/fuzz_model_msan
+/tests/corpus/
+/tests/lf-crashes/
+/tests/fuzz-crash.bin
+/tests/corpus_msan/
