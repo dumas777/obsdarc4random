@@ -47,7 +47,7 @@ You need Linux, a C11 compiler, `getentropy()` in libc (musl 1.1.20+, glibc 2.25
 - **No entropy.** If `getentropy()` fails, the process is killed with `SIGKILL`, as upstream does. There is no weak fallback.
 - **Same limits as upstream.** These functions are not async-signal-safe. Do not call them from a signal handler, or in a `vfork()` child.
 
-Security review: [SECURITY_REVIEW.md](SECURITY_REVIEW.md). In the port's glue, a fork child no longer crashes when another thread was setting the state up at the moment of the fork (`A4 FIX (#1)`), and the key is kept out of core dumps (`A4 FIX (#2)`).
+Security review: [SECURITY_REVIEW.md](SECURITY_REVIEW.md). In the port's glue, a fork child no longer crashes when another thread was setting the state up at the moment of the fork (`A4 FIX (#1)`), the key is kept out of core dumps (`A4 FIX (#2)`), and the test hooks are compiled only into the test builds (`A4 FIX (#3)`).
 
 On glibc 2.36 and later, libc has its own `arc4random`. Linking this library there replaces it in your program, which is useful only for testing.
 
@@ -95,7 +95,7 @@ The suite has been run on x86_64, on Linux 6.12, under:
 - Alpine Linux 3.24: musl 1.2.6, with gcc 15.2 and with clang 22.1 + lld;
 - Debian 13: glibc 2.41, with gcc 14.2 and with clang 19.1 + lld.
 
-It has not yet run on aarch64.
+And on aarch64 (2026-12-03), on Linux 6.18: Alpine Linux (musl) with gcc 15.2 and with clang + lld; Debian (glibc) with gcc 16.2 and with clang 23 + lld.
 
 ## Updating from OpenBSD
 

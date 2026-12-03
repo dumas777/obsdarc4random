@@ -8,7 +8,7 @@ Date: 2026-11-29. Scope: everything that is compiled into the library.
   - `chacha_private.h` rev 1.3
 - **Port code**: `compat/arc4random.h`, `arc4random_port.c` and `include/arc4random.h`.
 
-Result: **no vulnerabilities were found in the upstream code**. The port had one bug (#1), now fixed, and gained one hardening change (#2). Fixes are marked `A4 FIX (#n)` in the source, and each has a test that fails without it. Nothing was changed in `upstream/`, and nothing was sent to OpenBSD.
+Result: **no vulnerabilities were found in the upstream code**. The port had one bug (#1), now fixed, and gained two hardening changes (#2, #3). Fixes are marked `A4 FIX (#n)` in the source, and each has a test that fails without it. Nothing was changed in `upstream/`, and nothing was sent to OpenBSD.
 
 ## Findings
 
@@ -16,6 +16,7 @@ Result: **no vulnerabilities were found in the upstream code**. The port had one
 |---|-------|----------|--------|---------|
 | 1 | port (`_rs_atfork_child`) | low (crash) | fixed | **A fork child could crash on half-initialised state.** A thread forks while another thread is inside its first arc4random call. `_rs_allocate()` stores `rsx` and then `rs`, but neither the compiler nor the CPU (aarch64 is weakly ordered) guarantees that order. So the child can see `rs` set and `rsx` still NULL, and its first call then dereferences NULL. The fix: the atfork child handler discards a half-made state, and the child maps a new one. Test: `fork_torn_init`. |
 | 2 | port (`_rs_allocate`) | low (hardening) | fixed | **The key state went into core dumps.** A core dump (a crash, or `gcore` of a live process) contained the current ChaCha key, from which every later output of that process can be computed. OpenBSD has no equivalent flag here. The fix is `madvise(MADV_DONTDUMP)` on the state mapping. Test: `not_in_core_dumps`, which checks the `dd` VmFlag. |
+| 3 | port (test hooks) | low (hardening) | fixed | **The test hooks were in the release libraries.** `arc4random_port_rsx()` (returns the key state), `arc4random_port_set_rsx()`, `arc4random_port_wipe()` and `arc4random_port_wipeonfork()` were compiled into every build. Hidden visibility kept them out of the shared library's exports, but in `libarc4random.a` they were ordinary global symbols that any object in a statically linked program could call, or clash with. Code in the same process can already read its memory, so this is hardening, not an exploitable bug. The fix: they are compiled only with `-DARC4RANDOM_TEST_HOOKS`, which only the test builds pass. Test: `check_no_hooks` (red with GNU `nm` and `llvm-nm` before the fix). Found in the review of 2026-12-03. |
 | — | tests only | — | fixed | A data race on the stop flag in `fork_threads` (`volatile` replaced with `atomic_int`), found by TSan. A file and memory leak on an error path of the fuzzer's replay, found by scan-build. |
 
 ## Upstream code: reviewed, no vulnerability
@@ -44,6 +45,16 @@ These items were checked by hand, then confirmed by fuzzing against an independe
 - **Atfork registration failure.** If `pthread_atfork` fails (out of memory at load time), a child forked while another thread holds the lock can deadlock. This is a hang, not a predictable output.
 - **Same as upstream.** The functions are not async-signal-safe: a call from a signal handler can deadlock. They must not be used in a `vfork()` or `CLONE_VM` child.
 - **`getentropy` needs `getrandom(2)`** (Linux 3.17+). On older kernels every first call kills the process.
+
+## Review of 2026-12-03 (aarch64)
+
+The first run on aarch64 (an 8-core Chromebook, Linux, 4K pages, 48-bit addresses): `make gnu-test` and `make llvm-test` in Alpine (musl, gcc 15.2, clang) and Debian (glibc, gcc 16.2, clang 23 + lld) all passed. The code was reviewed again by hand. gcc 16 `-fanalyzer`, clang 23 `-Weverything` and clang 23's analyzer found nothing new: the same `ctarget` false positive and unterminated ChaCha constant as above, the `memset`/`memcpy` "insecure API" notes, and C++-only notes. One finding, #3 (hardening).
+
+Also noted, not changed:
+
+- **Key material left on the stack.** `chacha_encrypt_bytes()` keeps the key words in local variables (`j4`..`j11`) that it does not clear, so a later stack disclosure in the same thread could reveal a recent key, and with it the output until the next refill (at most 1 KiB, as the key changes on every refill). The same as upstream and as OpenBSD's own libc.
+- **Snapshots and clones of a whole process or VM** (CRIU, VM snapshot restore) repeat the stream, since nothing tells the generator. The same as upstream. Linux 6.11+'s vDSO `getrandom()` handles VM forks; this library does not use it.
+- **Not locked in memory.** The state is not `mlock`ed and can be swapped out, as on OpenBSD.
 
 ## Methods
 

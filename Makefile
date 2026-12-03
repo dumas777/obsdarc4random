@@ -55,7 +55,7 @@ libarc4random.so: libarc4random.so.$(SOVERSION)
 # the tests can count reseeds and make it fail; the _nowipe copy forces the
 # fork detection used on kernels without MADV_WIPEONFORK.
 
-TEST_DEFS =	-Dgetentropy=arc4test_getentropy
+TEST_DEFS =	-Dgetentropy=arc4test_getentropy -DARC4RANDOM_TEST_HOOKS
 
 tests/port.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(A4_CFLAGS) $(TEST_DEFS) \
@@ -78,7 +78,7 @@ tests/link_test: tests/link_test.c libarc4random.so
 
 # The differential fuzzer (tests/fuzz_model.c), unsanitised, for a short
 # run and the regression replays in "make test".
-FUZZ_DEFS =	-Dgetentropy=arc4fuzz_getentropy
+FUZZ_DEFS =	-Dgetentropy=arc4fuzz_getentropy -DARC4RANDOM_TEST_HOOKS
 
 tests/port_fuzz.o: $(SRCS)
 	$(CC) $(CFLAGS) $(CPPFLAGS) $(A4_CFLAGS) $(FUZZ_DEFS) \
@@ -96,6 +96,8 @@ test: all $(TESTS)
 	ARC4TEST_LABEL="nowipe: " ./tests/arc4random_test_nowipe || rc=1; \
 	LD_LIBRARY_PATH=. ./tests/link_test || rc=1; \
 	NM="$(NM)" sh tests/check_exports.sh libarc4random.so || rc=1; \
+	NM="$(NM)" sh tests/check_no_hooks.sh libarc4random.a \
+	    libarc4random.so.$(SOVERSION) || rc=1; \
 	./tests/fuzz_model -t 3 >/dev/null 2>&1 || { \
 	    echo "fuzz_model               FAIL"; rc=1; }; \
 	set -- tests/regressions/*.bin; \

@@ -141,9 +141,14 @@ _rs_forkdetect(void)
 	}
 }
 
+#ifdef ARC4RANDOM_TEST_HOOKS
 /*
- * For the tests only (hidden, so not in the shared library):
- * the fork detection mode, 1 = MADV_WIPEONFORK, 0 = fallback, -1 = no
+ * For the tests only.  A4 FIX (#3): compiled only into the test builds.
+ * Hidden visibility kept them out of the shared library's exports, but in
+ * libarc4random.a they were ordinary global symbols, which any object in
+ * the program could call (arc4random_port_rsx() returns the key state).
+ *
+ * The fork detection mode, 1 = MADV_WIPEONFORK, 0 = fallback, -1 = no
  * state yet; and the keystream state, for the backtracking tests.
  */
 int	arc4random_port_wipeonfork(void);
@@ -187,3 +192,4 @@ arc4random_port_wipe(void)
 	}
 	_ARC4_UNLOCK();
 }
+#endif /* ARC4RANDOM_TEST_HOOKS */
