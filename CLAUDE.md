@@ -1,6 +1,6 @@
 # arc4random-musl: project context
 
-- A standalone port of OpenBSD's arc4random to Linux libcs without it (musl first). It is **separate from ottomalloc** (~/dev/Malloc-Implementations-OpenBSD-): no shared code and no cross-references.
+- A standalone port of OpenBSD's arc4random to Linux libcs without it (musl first). It is **separate from ottomalloc** (~/dev/Malloc-Implementations-Ottomalloc): no shared code and no cross-references.
 - `upstream/` holds unmodified OpenBSD files; all porting code is in `compat/arc4random.h` and `arc4random_port.c`. Fix porting problems there, not in `upstream/`. The README has the revisions and how to update.
 - It exports the standard names (`arc4random`, `arc4random_buf`, `arc4random_uniform`) and nothing else: `-fvisibility=hidden`, with `include/arc4random.h` switching visibility to default when `ARC4RANDOM_BUILD` is defined.
 - Test hooks (`arc4random_port_wipeonfork`, `arc4random_port_rsx`, `arc4random_port_set_rsx`, `arc4random_port_wipe`) exist only with `-DARC4RANDOM_TEST_HOOKS`, which `TEST_DEFS` and `FUZZ_DEFS` pass (A4 FIX #3; `tests/check_no_hooks.sh` checks the release libraries). New hooks go inside that `#ifdef`. The suite links the object statically, built with `-Dgetentropy=arc4test_getentropy` (the fuzzer uses `arc4fuzz_getentropy`).
