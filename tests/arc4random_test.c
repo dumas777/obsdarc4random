@@ -18,6 +18,7 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include <pthread.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -684,6 +685,76 @@ t_entropy_fail(void)
 	exit(1);
 }
 
+/*
+ * A4 FIX (#4): the same as PID 1 of a PID namespace (a container's first
+ * process, or unshare -p -f), which Linux keeps from killing itself:
+ * raise(SIGKILL) returned there, and arc4random keyed ChaCha from an
+ * uninitialised buffer.  The child must not return from arc4random(), by
+ * whatever signal it dies.  The fault handlers are reset first because a
+ * sanitizer runtime would turn the C library's last resort (a fault) into
+ * a report and an exit.  Skipped, with a note, where the namespaces cannot
+ * be made: unprivileged user namespaces not allowed, or under TSan, whose
+ * runtime thread makes unshare(CLONE_NEWUSER) fail with EINVAL.
+ *
+ * A child makes the namespaces and leaves with _exit(), so this process
+ * keeps its own: LeakSanitizer cannot run at exit in the new user
+ * namespace.
+ */
+enum { PID1_DIED, PID1_NOT_PID1 = 2, PID1_RETURNED, PID1_NO_NS, PID1_ERROR };
+
+static int
+entropy_fail_as_pid1(void)
+{
+	pid_t pid;
+	int st;
+
+	if (unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0) {
+		fprintf(stderr, "entropy_fail_pid1: skipped: unshare(CLONE_NEWUSER"
+		    " | CLONE_NEWPID): %s\n", strerror(errno));
+		return PID1_NO_NS;
+	}
+	pid = fork();
+	if (pid < 0)
+		return PID1_ERROR;
+	if (pid == 0) {
+		if (getpid() != 1)
+			_exit(PID1_NOT_PID1);
+		signal(SIGSEGV, SIG_DFL);
+		signal(SIGBUS, SIG_DFL);
+		signal(SIGILL, SIG_DFL);
+		signal(SIGTRAP, SIG_DFL);
+		entropy_fail = 1;
+		(void)arc4random();
+		_exit(PID1_RETURNED);
+	}
+	if (waitpid(pid, &st, 0) != pid)
+		return PID1_ERROR;
+	if (WIFEXITED(st) && (WEXITSTATUS(st) == PID1_NOT_PID1 ||
+	    WEXITSTATUS(st) == PID1_RETURNED))
+		return WEXITSTATUS(st);
+	return PID1_DIED;
+}
+
+static void
+t_entropy_fail_pid1(void)
+{
+	pid_t pid;
+	int st;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(entropy_fail_as_pid1());
+	CHECK(waitpid(pid, &st, 0) == pid);
+	CHECK(WIFEXITED(st));
+	if (WEXITSTATUS(st) == PID1_NO_NS)
+		return;
+	if (WEXITSTATUS(st) == PID1_RETURNED)
+		fprintf(stderr, "arc4random returned without entropy as "
+		    "PID 1\n");
+	CHECK(WEXITSTATUS(st) == PID1_DIED);
+}
+
 /* ------------------------------------------------------------------ */
 /* Runner                                                             */
 /* ------------------------------------------------------------------ */
@@ -710,6 +781,7 @@ static const struct test {
 	{ "fork_torn_init",	t_fork_torn_init,	0 },
 	{ "not_in_core_dumps",	t_not_in_core_dumps,	0 },
 	{ "entropy_fail",	t_entropy_fail,		SIGKILL },
+	{ "entropy_fail_pid1",	t_entropy_fail_pid1,	0 },
 };
 #define NTESTS	(sizeof(tests) / sizeof(tests[0]))
 

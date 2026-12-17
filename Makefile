@@ -8,11 +8,14 @@
 #   make llvm-test    clean, then the tests built only with LLVM: clang,
 #                     ld.lld, llvm-ar, llvm-nm
 #   (both toolchains are supported equally; CC, AR, NM, LDFLAGS override)
-#   make sanitize     the tests under ASan+UBSan (glibc; not musl)
+#   make sanitize     the tests under ASan+UBSan (glibc; on musl clang
+#                     with compiler-rt: Void's gcc has no sanitizer
+#                     runtimes)
 #   make fuzz         differential fuzzer, built-in driver, FUZZ_SECS
-#                     (musl: FUZZ_SAN="-fsanitize=undefined
-#                      -fsanitize-trap=undefined", it has no ASan)
-#   make tsan         the thread and fork tests under TSan (gcc or clang)
+#                     (without ASan: FUZZ_SAN="-fsanitize=undefined
+#                      -fsanitize-trap=undefined")
+#   make tsan         the thread and fork tests under TSan (gcc or clang;
+#                     not on Void's musl: clang's TSan crashes at start)
 #   make fuzz-libfuzzer CC=clang     coverage-guided, ASan+UBSan
 #   make fuzz-msan CC=clang          coverage-guided, MemorySanitizer
 #                     (clang only: gcc has neither libFuzzer nor MSan)
@@ -171,6 +174,8 @@ fuzz-msan: tests/fuzz_model_msan
 	    -artifact_prefix=tests/lf-crashes/ tests/corpus
 
 # Data races: the suite (its thread and fork tests) under ThreadSanitizer.
+# Where it stops at start with "unexpected memory mapping" (gcc 14 under
+# WSL2's Linux 6.18), run ./tests/arc4random_test_tsan under setarch -R.
 tests/arc4random_test_tsan: tests/arc4random_test.c $(SRCS)
 	$(CC) -O1 -g -fsanitize=thread $(CPPFLAGS) $(A4_CFLAGS) $(TEST_DEFS) \
 	    -c arc4random_port.c -o tests/port_tsan.o

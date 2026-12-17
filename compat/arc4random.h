@@ -44,6 +44,7 @@
 
 #include <pthread.h>
 #include <signal.h>
+#include <stdlib.h>
 #include <unistd.h>
 
 #ifndef MADV_WIPEONFORK
@@ -94,6 +95,15 @@ static inline void
 _getentropy_fail(void)
 {
 	raise(SIGKILL);
+	/*
+	 * A4 FIX (#4): Linux drops a SIGKILL that PID 1 of a PID namespace (a
+	 * container's first process, unshare -p -f) sends itself, so raise()
+	 * returned, and upstream's _rs_stir() keyed ChaCha from an
+	 * uninitialised buffer.  abort() never returns: where SIGABRT is
+	 * dropped too, the C library ends with a fault, which the kernel
+	 * always delivers.
+	 */
+	abort();
 }
 
 static inline int

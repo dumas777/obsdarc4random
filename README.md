@@ -44,10 +44,10 @@ You need Linux, a C11 compiler, `getentropy()` in libc (musl 1.1.20+, glibc 2.25
 
 - **Fork safety.** OpenBSD maps the generator state `MAP_INHERIT_ZERO`, so a fork child finds it zeroed and reseeds instead of repeating the parent's numbers. On Linux 4.14+ the port uses the equivalent, `madvise(MADV_WIPEONFORK)`. That also covers children created by a raw `clone` syscall, which skip `pthread_atfork` handlers. On older kernels it falls back to zeroing the state itself when `getpid()` changes or a `pthread_atfork` child handler has run.
 - **Locking.** One pthread mutex, like OpenBSD's `_ARC4_LOCK`. A fork child reinitialises it, so a lock held by a thread that does not exist in the child cannot deadlock it. The port takes no lock before fork, so it cannot deadlock against your own `pthread_atfork` handlers.
-- **No entropy.** If `getentropy()` fails, the process is killed with `SIGKILL`, as upstream does. There is no weak fallback.
+- **No entropy.** If `getentropy()` fails, the process is killed with `SIGKILL`, as upstream does, and where that signal is dropped (Linux does not let a PID namespace's init, such as a container's first process, kill itself that way) with `abort()`. There is no weak fallback.
 - **Same limits as upstream.** These functions are not async-signal-safe. Do not call them from a signal handler, or in a `vfork()` child.
 
-Security review: [SECURITY_REVIEW.md](SECURITY_REVIEW.md). In the port's glue, a fork child no longer crashes when another thread was setting the state up at the moment of the fork (`A4 FIX (#1)`), the key is kept out of core dumps (`A4 FIX (#2)`), and the test hooks are compiled only into the test builds (`A4 FIX (#3)`).
+Security review: [SECURITY_REVIEW.md](SECURITY_REVIEW.md). In the port's glue, a fork child no longer crashes when another thread was setting the state up at the moment of the fork (`A4 FIX (#1)`), the key is kept out of core dumps (`A4 FIX (#2)`), the test hooks are compiled only into the test builds (`A4 FIX (#3)`), and a process with no entropy no longer gets numbers when it is PID 1 of a PID namespace (`A4 FIX (#4)`).
 
 On glibc 2.36 and later, libc has its own `arc4random`. Linking this library there replaces it in your program, which is useful only for testing.
 
@@ -60,15 +60,15 @@ On glibc 2.36 and later, libc has its own `arc4random`. Linking this library the
 - the reseed interval, with getentropy calls counted through a test hook;
 - reseeding after `fork`, a raw `clone`, and nested forks;
 - threads never receiving the same bytes, and `fork` while other threads are inside `arc4random` (no deadlock);
-- the fork-detection mode, getentropy failure (`SIGKILL`), and backtracking resistance: delivered output is erased from the buffer, and the key changes on every refill;
+- the fork-detection mode, getentropy failure (`SIGKILL`; and as PID 1 of new user and PID namespaces, skipped where they cannot be made), and backtracking resistance: delivered output is erased from the buffer, and the key changes on every refill;
 - a fork child that sees half-initialised state, and keeping the key out of core dumps.
 
 `make test` also runs the differential fuzzer (`tests/fuzz_model.c`) for 3 seconds and replays `tests/regressions/*.bin`. The fuzzer compares every output byte, and the internal state after every call, with an independent model whose ChaCha20 is written from RFC 8439. Longer runs:
 
 ```sh
 make fuzz                       # ASan+UBSan, FUZZ_SECS=60, gcc or clang
-make fuzz FUZZ_SAN="-fsanitize=undefined -fsanitize-trap=undefined"  # musl: no ASan
-make tsan                       # thread and fork tests under TSan, gcc or clang
+make fuzz FUZZ_SAN="-fsanitize=undefined -fsanitize-trap=undefined"  # without ASan
+make tsan                       # thread and fork tests under TSan, gcc or clang (not on Void's musl)
 make fuzz-libfuzzer CC=clang    # coverage-guided; clang only (gcc has no libFuzzer)
 make fuzz-msan CC=clang         # MemorySanitizer; clang only (gcc has no MSan)
 ```
@@ -81,6 +81,7 @@ Mutation testing confirmed that each protection has a test that fails when it is
 - no atfork handler, or no mutex reinit in it;
 - no lock;
 - `SIGKILL` removed;
+- `abort()` after it replaced by `raise(SIGABRT)`;
 - the rejection loop removed from `arc4random_uniform`;
 - the reseed counter never decremented;
 - 18 instead of 20 ChaCha rounds;
@@ -89,13 +90,17 @@ Mutation testing confirmed that each protection has a test that fails when it is
 - no rekey after a refill;
 - each `A4 FIX` removed.
 
-`make sanitize` runs the suite under ASan+UBSan (glibc only: musl has no ASan).
+`make sanitize` runs the suite under ASan+UBSan: on glibc, and on musl with clang and its compiler-rt (on Void Linux, gcc has no sanitizer runtimes).
 
 The suite has been run on x86_64, on Linux 6.12, under:
 - Alpine Linux 3.24: musl 1.2.6, with gcc 15.2 and with clang 22.1 + lld;
 - Debian 13: glibc 2.41, with gcc 14.2 and with clang 19.1 + lld.
 
 And on aarch64 (2026-12-03), on Linux 6.18: Alpine Linux (musl) with gcc 15.2 and with clang + lld; Debian (glibc) with gcc 16.2 and with clang 23 + lld.
+
+With `A4 FIX (#4)` (2026-12-17), on x86_64, Linux 6.18:
+- Void Linux: musl 1.2.6, with gcc 14.2.1 and with clang 21.1.8 + lld;
+- Debian 13 under WSL2: glibc 2.41, with gcc 14.2.
 
 ## Updating from OpenBSD
 

@@ -9,3 +9,5 @@
 - Use **TDD**: write the test first, see it fail, implement, then mutation-check (break the code and confirm the test fails).
 - Test in Alpine without sudo: `unshare -r chroot /home/dumas777/alpine-chroot /bin/sh -c '. /etc/profile; cd <dir>; make clean test'`. Run `make clean` when switching between the host and the chroot, because their binaries are not interchangeable.
 - Tested on aarch64 on 2026-12-03 (a Chromebook: Alpine and Debian chroots, both toolchains).
+- `entropy_fail_pid1` (A4 FIX #4) needs a child that makes new user and PID namespaces, so that its own child is PID 1; the test process keeps its namespaces (LeakSanitizer cannot run at exit in the new user namespace). It skips with a note where `unshare()` fails: no unprivileged user namespaces, or under TSan (its runtime thread gives EINVAL).
+- Also tested on 2026-12-17 on a Void Linux musl VM (gcc 14.2.1, clang 21.1.8): its gcc has no sanitizer runtimes, and clang's TSan crashes at start there, so `make sanitize` and `make fuzz` need `CC=clang`, and `make tsan` cannot run.
