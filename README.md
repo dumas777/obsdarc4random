@@ -98,9 +98,10 @@ The suite has been run on x86_64, on Linux 6.12, under:
 
 And on aarch64 (2026-12-03), on Linux 6.18: Alpine Linux (musl) with gcc 15.2 and with clang + lld; Debian (glibc) with gcc 16.2 and with clang 23 + lld.
 
-With `A4 FIX (#4)` (2026-12-17), on x86_64, Linux 6.18:
-- Void Linux: musl 1.2.6, with gcc 14.2.1 and with clang 21.1.8 + lld;
-- Debian 13 under WSL2: glibc 2.41, with gcc 14.2.
+With `A4 FIX (#4)` (2026-12-17), on x86_64:
+- Void Linux, Linux 6.18: musl 1.2.6, with gcc 14.2.1 and with clang 21.1.8 + lld;
+- Rocky Linux 10.3, Linux 6.12: glibc 2.39, with gcc 14.4.1 and with clang 22.1.8 + lld;
+- Debian 13 under WSL2, Linux 6.18: glibc 2.41, with gcc 14.2.
 
 ## Updating from OpenBSD
 

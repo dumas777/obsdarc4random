@@ -10,15 +10,23 @@
 
 #include <arc4random.h>
 
+/*
+ * Where this program's calls to name go: the first definition after the
+ * program itself, which defines none of the three.  Not the function's
+ * address as the program sees it: in a program not built as PIE (the
+ * default of Rocky Linux's gcc and clang) that is a stub inside the
+ * program, whatever the calls bind to.
+ */
 static int
-from_lib(const char *name, void *fn)
+from_lib(const char *name)
 {
-	Dl_info info;
+	Dl_info info = { 0 };
+	void *fn = dlsym(RTLD_NEXT, name);
 
-	if (dladdr(fn, &info) == 0 || info.dli_fname == NULL ||
+	if (fn == NULL || dladdr(fn, &info) == 0 || info.dli_fname == NULL ||
 	    strstr(info.dli_fname, "libarc4random.so") == NULL) {
-		printf("%s comes from %s\n", name,
-		    info.dli_fname ? info.dli_fname : "?");
+		printf("%s comes from %s\n", name, fn == NULL ? "nowhere" :
+		    info.dli_fname != NULL ? info.dli_fname : "?");
 		return 0;
 	}
 	return 1;
@@ -30,9 +38,9 @@ main(void)
 	unsigned char a[32], b[32];
 	int ok = 1;
 
-	ok &= from_lib("arc4random", (void *)arc4random);
-	ok &= from_lib("arc4random_buf", (void *)arc4random_buf);
-	ok &= from_lib("arc4random_uniform", (void *)arc4random_uniform);
+	ok &= from_lib("arc4random");
+	ok &= from_lib("arc4random_buf");
+	ok &= from_lib("arc4random_uniform");
 	arc4random_buf(a, sizeof(a));
 	arc4random_buf(b, sizeof(b));
 	ok &= memcmp(a, b, sizeof(a)) != 0;
