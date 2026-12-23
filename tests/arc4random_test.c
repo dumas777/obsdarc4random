@@ -627,6 +627,31 @@ t_fork_torn_init(void)
 }
 
 /*
+ * A4 FIX (#5): a fork child holds nothing of its parent's state once the
+ * atfork child handler has run, before it draws a byte.  Without
+ * MADV_WIPEONFORK (kernels before 4.14; the _nowipe build), the handler
+ * only marked the state, and until its first draw every child kept the
+ * parent's key and buffered keystream, from which the parent's next
+ * output follows.
+ */
+static void
+t_fork_state_cleared(void)
+{
+	const unsigned char *v;
+	pid_t pid;
+
+	(void)arc4random();
+	v = (const unsigned char *)rsx_view();
+	CHECK(!all_bytes(v, sizeof(struct rsx_view), 0));
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(!all_bytes(v, sizeof(struct rsx_view), 0));
+	wait_ok(pid);
+	CHECK(!all_bytes(v, sizeof(struct rsx_view), 0)); /* the parent's */
+}
+
+/*
  * The flags of the mapping holding the generator state, from
  * /proc/self/smaps: "dd" = MADV_DONTDUMP, "wf" = MADV_WIPEONFORK.
  */
@@ -779,6 +804,7 @@ static const struct test {
 	{ "fork_threads",	t_fork_threads,		0 },
 	{ "mode",		t_mode,			0 },
 	{ "fork_torn_init",	t_fork_torn_init,	0 },
+	{ "fork_state_cleared",	t_fork_state_cleared,	0 },
 	{ "not_in_core_dumps",	t_not_in_core_dumps,	0 },
 	{ "entropy_fail",	t_entropy_fail,		SIGKILL },
 	{ "entropy_fail_pid1",	t_entropy_fail_pid1,	0 },

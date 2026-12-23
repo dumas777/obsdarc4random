@@ -42,12 +42,12 @@ You need Linux, a C11 compiler, `getentropy()` in libc (musl 1.1.20+, glibc 2.25
 
 ## What the port does
 
-- **Fork safety.** OpenBSD maps the generator state `MAP_INHERIT_ZERO`, so a fork child finds it zeroed and reseeds instead of repeating the parent's numbers. On Linux 4.14+ the port uses the equivalent, `madvise(MADV_WIPEONFORK)`. That also covers children created by a raw `clone` syscall, which skip `pthread_atfork` handlers. On older kernels it falls back to zeroing the state itself when `getpid()` changes or a `pthread_atfork` child handler has run.
+- **Fork safety.** OpenBSD maps the generator state `MAP_INHERIT_ZERO`, so a fork child finds it zeroed and reseeds instead of repeating the parent's numbers. On Linux 4.14+ the port uses the equivalent, `madvise(MADV_WIPEONFORK)`. That also covers children created by a raw `clone` syscall, which skip `pthread_atfork` handlers. On older kernels the `pthread_atfork` child handler zeroes the state itself, and a `getpid()` check covers raw clones.
 - **Locking.** One pthread mutex, like OpenBSD's `_ARC4_LOCK`. A fork child reinitialises it, so a lock held by a thread that does not exist in the child cannot deadlock it. The port takes no lock before fork, so it cannot deadlock against your own `pthread_atfork` handlers.
 - **No entropy.** If `getentropy()` fails, the process is killed with `SIGKILL`, as upstream does, and where that signal is dropped (Linux does not let a PID namespace's init, such as a container's first process, kill itself that way) with `abort()`. There is no weak fallback.
 - **Same limits as upstream.** These functions are not async-signal-safe. Do not call them from a signal handler, or in a `vfork()` child.
 
-Security review: [SECURITY_REVIEW.md](SECURITY_REVIEW.md). In the port's glue, a fork child no longer crashes when another thread was setting the state up at the moment of the fork (`A4 FIX (#1)`), the key is kept out of core dumps (`A4 FIX (#2)`), the test hooks are compiled only into the test builds (`A4 FIX (#3)`), and a process with no entropy no longer gets numbers when it is PID 1 of a PID namespace (`A4 FIX (#4)`).
+Security review: [SECURITY_REVIEW.md](SECURITY_REVIEW.md). In the port's glue, a fork child no longer crashes when another thread was setting the state up at the moment of the fork (`A4 FIX (#1)`), the key is kept out of core dumps (`A4 FIX (#2)`), the test hooks are compiled only into the test builds (`A4 FIX (#3)`), a process with no entropy no longer gets numbers when it is PID 1 of a PID namespace (`A4 FIX (#4)`), and on kernels without `MADV_WIPEONFORK` a fork child no longer keeps its parent's key until its first call (`A4 FIX (#5)`).
 
 On glibc 2.36 and later, libc has its own `arc4random`. Linking this library there replaces it in your program, which is useful only for testing.
 

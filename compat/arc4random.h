@@ -28,8 +28,8 @@
  * on its next call instead of repeating the parent's stream.  Linux 4.14+
  * has the same thing as madvise(MADV_WIPEONFORK), and it also covers forks
  * that bypass libc (a raw clone syscall).  On older kernels the madvise
- * fails, and _rs_forkdetect() zeroes the state itself when getpid()
- * changes or the pthread_atfork child handler has run.
+ * fails: the pthread_atfork child handler zeroes the state (A4 FIX #5),
+ * and _rs_forkdetect() does when getpid() changes (a raw clone).
  *
  * Locking.  One mutex, as OpenBSD's _ARC4_LOCK.  A fork child must not
  * inherit it held by a thread that does not exist there, so the atfork
@@ -37,8 +37,8 @@
  * handler: taking the lock before fork would deadlock against a program
  * whose own prepare handler needs a lock that a thread holds while calling
  * arc4random.  The child never uses whatever the parent's threads left
- * half-written, because the state is zeroed (kernel or _rs_forkdetect)
- * before its first use there.
+ * half-written, because the state is zeroed (kernel, child handler or
+ * _rs_forkdetect) before its first use there.
  */
 #include <sys/mman.h>
 
@@ -75,6 +75,17 @@ _rs_atfork_child(void)
 	if (rs == NULL || rsx == NULL) {
 		rs = NULL;
 		rsx = NULL;
+	} else {
+		/*
+		 * A4 FIX (#5), hardening: zero a whole state here and now, as
+		 * MADV_WIPEONFORK would have, not at the child's first draw
+		 * (_rs_forkdetect(), which still runs, for raw clones).  On
+		 * kernels without it, every fork child used to hold the
+		 * parent's key and buffered keystream until then, from which
+		 * the parent's next output follows.
+		 */
+		memset(rs, 0, sizeof(*rs));
+		memset(rsx, 0, sizeof(*rsx));
 	}
 	/* reinitialise rather than unlock: the owner is not in this process */
 	pthread_mutex_init(&arc4random_mtx, NULL);
