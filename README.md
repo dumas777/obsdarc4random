@@ -109,4 +109,6 @@ Copy the new `arc4random.c`, `arc4random_uniform.c`, `chacha_private.h` and `arc
 
 ## License
 
-ISC, as upstream; see the file headers. The copyright holders of the OpenBSD code are David Mazieres, Damien Miller, Markus Friedl and Theo de Raadt. ChaCha is D. J. Bernstein's public-domain reference code.
+ISC, the license of the OpenBSD code it is built from: see [LICENSE](LICENSE). The copyright holders of the OpenBSD code are David Mazieres, Damien Miller, Markus Friedl and Theo de Raadt.
+
+Two files in `upstream/` have other terms, stated at the top of each: `chacha_private.h` is D. J. Bernstein's public-domain reference code, and the man page `arc4random.3` is under Niels Provos' 4-clause BSD license.
