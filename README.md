@@ -96,7 +96,7 @@ The suite has been run on x86_64, on Linux 6.12, under:
 - Alpine Linux 3.24: musl 1.2.6, with gcc 15.2 and with clang 22.1 + lld;
 - Debian 13: glibc 2.41, with gcc 14.2 and with clang 19.1 + lld.
 
-And on aarch64 (2026-12-03), on Linux 6.18: Alpine Linux (musl) with gcc 15.2 and with clang + lld; Debian (glibc) with gcc 16.2 and with clang 23 + lld.
+And on aarch64 (2026-12-03), on Linux 6.18: Alpine Linux (musl) with gcc 15.2 and with clang + lld; Debian (glibc) with gcc 16.2 and with clang 23 + lld. Again on 2026-12-27, with every `A4 FIX` up to #5, on Linux 7.2: Alpine Linux 3.25 (musl 1.2.6) with gcc 15.2 and with clang 23.1 + lld; Debian sid (glibc 2.44) with gcc 16.2 and with clang 23.1 + lld.
 
 With `A4 FIX (#4)` (2026-12-17), on x86_64:
 - Void Linux, Linux 6.18: musl 1.2.6, with gcc 14.2.1 and with clang 21.1.8 + lld;

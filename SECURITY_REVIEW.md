@@ -69,6 +69,14 @@ Run after the fix, on x86_64:
 - Debian 13 under WSL2, glibc 2.41, gcc 14.2.0: `make gnu-test` and `make sanitize` passed; `make tsan` passed with ASLR off (`setarch -R`). With ASLR on, gcc 14's TSan stops at start under this kernel ("unexpected memory mapping"), the old code too. Under TSan `entropy_fail_pid1` skips: the runtime's thread makes `unshare(CLONE_NEWUSER)` fail with EINVAL. No clang there.
 - Not run this time: Alpine, aarch64.
 
+## Runs of 2026-12-27 (aarch64)
+
+Tests only, no new review: the first recorded run of #4 and #5 on aarch64, at 914e49c on the same Chromebook as above (Linux 7.2, 4K pages), in Debian sid (glibc 2.44, gcc 16.2, clang 23.1.8 + lld) and Alpine 3.25 (musl 1.2.6, gcc 15.2, clang 23.1.6 + lld).
+
+- `make gnu-test` and `make llvm-test` passed in both. `entropy_fail_pid1` (#4) skips in a chroot, where the kernel allows no new user namespaces, so it was run apart, outside a chroot: it passes in both builds, with both compilers, on both C libraries.
+- The suite under ASan+UBSan (`make sanitize`) and under TSan (`make tsan`), with ASLR on, passed with both compilers on Debian and with clang on Alpine, where clang's TSan does run, unlike on Void. Alpine's gcc has no sanitizer runtimes.
+- The differential fuzzer found nothing, 60 s for each run: the built-in driver under ASan+UBSan (gcc and clang on Debian, clang on Alpine) and under trapping UBSan (gcc on Alpine); libFuzzer with ASan+UBSan and with MemorySanitizer (clang, on both). On Alpine, libFuzzer ends with a LeakSanitizer report of 56 bytes from its own memory-watching thread (`fuzzer::StartRssThread`), which was suppressed by name.
+
 ## Methods
 
 - **Manual review** of all compiled code.
