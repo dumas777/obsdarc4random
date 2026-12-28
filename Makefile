@@ -29,7 +29,21 @@ CFLAGS ?=	-O2 -g
 PREFIX ?=	/usr/local
 SOVERSION =	0
 
-A4_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -Wall -Icompat
+# The CPU's branch protection (A4 FIX #6), where the compiler has it for
+# this processor (x86_64 and aarch64): landing pads for indirect branches,
+# and return addresses kept on the CPU's shadow stack or signed.  A program
+# gets the shadow stack only if every library it loads is built for it.
+# "make HARDEN=0" builds without.
+HARDEN ?=	1
+HARDEN_BRANCH != [ "$(HARDEN)" = 0 ] || \
+		for f in -fcf-protection=full -mbranch-protection=standard; do \
+		    echo 'int main(void) { return 0; }' | $(CC) -Werror $$f \
+		    -x c -o a4_probe.out - >/dev/null 2>&1 && \
+		    printf '%s ' "$$f"; \
+		done; rm -f a4_probe.out
+
+A4_CFLAGS =	-std=gnu11 -fPIC -fvisibility=hidden -Wall -Icompat \
+		$(HARDEN_BRANCH)
 LIBS =		-lpthread
 
 SRCS =		arc4random_port.c compat/arc4random.h include/arc4random.h \
@@ -101,6 +115,8 @@ test: all $(TESTS)
 	NM="$(NM)" sh tests/check_exports.sh libarc4random.so || rc=1; \
 	NM="$(NM)" sh tests/check_no_hooks.sh libarc4random.a \
 	    libarc4random.so.$(SOVERSION) || rc=1; \
+	sh tests/check_branch.sh libarc4random.so \
+	    "$(CC) $(CFLAGS) $(LDFLAGS)" $(HARDEN) || rc=1; \
 	./tests/fuzz_model -t 3 >/dev/null 2>&1 || { \
 	    echo "fuzz_model               FAIL"; rc=1; }; \
 	set -- tests/regressions/*.bin; \
@@ -206,7 +222,7 @@ clean:
 	    libarc4random.so.$(SOVERSION) tests/*.o $(TESTS) \
 	    tests/arc4random_test_san tests/arc4random_test_tsan \
 	    tests/fuzz_model_san tests/fuzz_model_libfuzzer \
-	    tests/fuzz_model_msan
+	    tests/fuzz_model_msan tests/entry_marks a4_probe.out
 
 .PHONY: all test gnu-test llvm-test sanitize fuzz fuzz-libfuzzer fuzz-msan tsan \
 		install clean

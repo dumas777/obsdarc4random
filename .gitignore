@@ -6,6 +6,8 @@
 /tests/arc4random_test_nowipe
 /tests/arc4random_test_san
 /tests/link_test
+/tests/entry_marks
+/a4_probe.out
 /tests/arc4random_test_tsan
 /tests/fuzz_model
 /tests/fuzz_model_san
