@@ -117,6 +117,8 @@ test: all $(TESTS)
 	    libarc4random.so.$(SOVERSION) || rc=1; \
 	sh tests/check_branch.sh libarc4random.so \
 	    "$(CC) $(CFLAGS) $(LDFLAGS)" $(HARDEN) || rc=1; \
+	sh tests/check_install.sh "$(MAKE)" \
+	    libarc4random.so.$(SOVERSION) || rc=1; \
 	./tests/fuzz_model -t 3 >/dev/null 2>&1 || { \
 	    echo "fuzz_model               FAIL"; rc=1; }; \
 	set -- tests/regressions/*.bin; \
@@ -203,12 +205,18 @@ tsan: tests/arc4random_test_tsan
 
 # --- install -------------------------------------------------------------
 
+# The library is renamed into place, never written over the old one: programs
+# that use it have that file mapped and would crash (tests/check_install.sh).
 install: all
 	mkdir -p $(DESTDIR)$(PREFIX)/include $(DESTDIR)$(PREFIX)/lib \
 	    $(DESTDIR)$(PREFIX)/share/man/man3
 	cp include/arc4random.h $(DESTDIR)$(PREFIX)/include/
-	cp libarc4random.a libarc4random.so.$(SOVERSION) \
-	    $(DESTDIR)$(PREFIX)/lib/
+	cp libarc4random.a $(DESTDIR)$(PREFIX)/lib/
+	cp libarc4random.so.$(SOVERSION) \
+	    $(DESTDIR)$(PREFIX)/lib/libarc4random.so.$(SOVERSION).new
+	chmod 755 $(DESTDIR)$(PREFIX)/lib/libarc4random.so.$(SOVERSION).new
+	mv -f $(DESTDIR)$(PREFIX)/lib/libarc4random.so.$(SOVERSION).new \
+	    $(DESTDIR)$(PREFIX)/lib/libarc4random.so.$(SOVERSION)
 	ln -sf libarc4random.so.$(SOVERSION) \
 	    $(DESTDIR)$(PREFIX)/lib/libarc4random.so
 	cp upstream/arc4random.3 $(DESTDIR)$(PREFIX)/share/man/man3/
@@ -223,6 +231,15 @@ clean:
 	    tests/arc4random_test_san tests/arc4random_test_tsan \
 	    tests/fuzz_model_san tests/fuzz_model_libfuzzer \
 	    tests/fuzz_model_msan tests/entry_marks a4_probe.out
+	rm -f tests/install-tmp/in-use tests/install-tmp/log \
+	    tests/install-tmp/p/lib/libarc4random.* \
+	    tests/install-tmp/p/include/arc4random.h \
+	    tests/install-tmp/p/share/man/man3/arc4random*.3
+	for d in tests/install-tmp/p/share/man/man3 \
+	    tests/install-tmp/p/share/man tests/install-tmp/p/share \
+	    tests/install-tmp/p/include tests/install-tmp/p/lib \
+	    tests/install-tmp/p tests/install-tmp; do \
+	    if [ -d $$d ]; then rmdir $$d; fi; done
 
 .PHONY: all test gnu-test llvm-test sanitize fuzz fuzz-libfuzzer fuzz-msan tsan \
 		install clean
