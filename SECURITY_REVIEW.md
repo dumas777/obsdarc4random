@@ -97,6 +97,8 @@ Run on Debian 13 (glibc 2.41) and Alpine 3.25 (musl 1.2.6), x86_64: `make gnu-te
 
 A reader who had not written them went through #7 to #9, with a signal at every instruction of a call: each kind of call, a first, an ordinary and a reseeding one, `fork()`, `_Fork()` and `clone`, 20 builds of gcc and clang, glibc and musl, with and without the kernel's wipe. In about 1.67 million children no byte was repeated, and none crashed or hung; the code from before #9 failed in 62 of 64 settings. Two forks within one call, one in the other's child, showed #10, which was then seen to be older than that. With its fix, the same programs find nothing. The limits it noted are under "Residual risks".
 
+Run with the final code, gcc and clang each: `make test` on x86_64 (Debian 13 and Alpine 3.25), on a Raspberry Pi 4 (aarch64, Debian 13) and on a riscv64 board (Debian 13 and Alpine 3.25); `make sanitize` with gcc and `make tsan` with clang on x86_64. Everything passed. Twelve changes that break the fixes were all caught. On the boards `no_key_on_stack` first failed with clang: the test found its own copy of the key, which clang keeps in registers there. It now holds the key in a changed form only.
+
 ## Methods
 
 - **Manual review** of all compiled code.
