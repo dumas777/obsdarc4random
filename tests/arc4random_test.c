@@ -1186,7 +1186,11 @@ t_state_stored_last(void)
 			kill(pid, SIGKILL);
 			skip("this kernel cannot step through a program");
 		}
-		CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st));
+		CHECK(waitpid(pid, &st, 0) == pid);
+		/* Linux 6.18 on an e5500 (ppc64): it accepts, and runs on */
+		if (i == 0 && WIFEXITED(st))
+			skip("this kernel cannot step through a program");
+		CHECK(WIFSTOPPED(st));
 		CHECK(i < 100000);
 	}
 	st = is_set(pid, w[1]);
