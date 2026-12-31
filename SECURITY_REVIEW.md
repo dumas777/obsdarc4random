@@ -100,7 +100,7 @@ Run on Debian 13 (glibc 2.41) and Alpine 3.25 (musl 1.2.6), x86_64: `make gnu-te
 
 A reader who had not written them went through #7 to #9, with a signal at every instruction of a call (inside ChaCha's rounds, at every 211th in some runs): each kind of call, a first, an ordinary and a reseeding one, `fork()`, `_Fork()` and `clone`, 20 builds of gcc and clang, glibc and musl, with and without the kernel's wipe. In about 1.67 million children no byte was repeated, and none crashed or hung; the code from before #9 failed in 62 of 64 settings. Two forks within one call, one in the other's child, showed #10, which was then seen to be older than that. With its fix, the same programs find nothing, but for a crash in the first call that led to #11; with that fixed too, nothing. The order in which the state is cleared was checked in the machine code of 28 builds. The limits it noted are under "Residual risks".
 
-Run with the final code, gcc and clang each: `make test` on x86_64 (Debian 13 and Alpine 3.25), on a Raspberry Pi 4 (aarch64, Debian 13) and on a riscv64 board (Debian 13 and Alpine 3.25); `make sanitize` with gcc and `make tsan` with clang on x86_64. Everything passed. Thirteen changes that break the fixes were all caught. On the boards `no_key_on_stack` first failed with clang: the test found its own copy of the key, which clang keeps in registers there. It now holds the key in a changed form only.
+Run with the code up to #11, gcc and clang each: `make test` on x86_64 (Debian 13 and Alpine 3.25), on a Raspberry Pi 4 (aarch64, Debian 13) and on a riscv64 board (Debian 13 and Alpine 3.25); `make sanitize` with gcc and `make tsan` with clang on x86_64. Everything passed. Thirteen changes that break the fixes were all caught. On the boards `no_key_on_stack` first failed with clang: the test found its own copy of the key, which clang keeps in registers there. It now holds the key in a changed form only.
 
 ## Runs of 2026-12-30 (ppc64 and aarch64)
 
@@ -108,7 +108,8 @@ Tests only, with the final code (up to #12), gcc and clang each: `make test` wit
 
 - The first runs on ppc64 (big-endian, ELFv1): a T1040 board (e5500, Linux 6.18), with Debian sid (glibc 2.44, gcc 16.2, clang 23.1.8) and Gentoo (musl 1.2.6, gcc 16.2.1, clang 23.1.8). `state_stored_last` (#11) first failed there: this kernel accepts `PTRACE_SINGLESTEP`, but does not stop the program, with or without this library. The test skips there now. The order of the two stores was read in the machine code instead: right with gcc and clang at `-O1`, `-O2`, `-O3` and `-Os`; without the fix, wrong with gcc at `-O2` and `-O3`.
 - aarch64: the Chromebook of 2026-12-27, with the same systems and compilers. `state_stored_last` passes there, and still fails with the two stores swapped.
-- `entropy_fail_pid1` ran on the board with glibc, and passed. In the chroots (musl on the board, both on the Chromebook) no new PID namespace can be made, and it skips.
+- Again with #12, `make test`, gcc and clang: x86_64 (Debian 13 and Alpine 3.25), the Raspberry Pi 4 (Debian 13) and the riscv64 board (Debian 13 and Alpine 3.25). Everything passed. `state_stored_last` skips on the riscv64 board, whose kernel cannot step through a program. Not run with 16 or 64 KiB pages yet.
+- `entropy_fail_pid1` ran on the T1040 board with glibc, and passed. In the chroots (musl on that board, both on the Chromebook) no new PID namespace can be made, and it skips.
 
 ## Methods
 
