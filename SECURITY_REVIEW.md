@@ -102,6 +102,14 @@ A reader who had not written them went through #7 to #9, with a signal at every 
 
 Run with the final code, gcc and clang each: `make test` on x86_64 (Debian 13 and Alpine 3.25), on a Raspberry Pi 4 (aarch64, Debian 13) and on a riscv64 board (Debian 13 and Alpine 3.25); `make sanitize` with gcc and `make tsan` with clang on x86_64. Everything passed. Thirteen changes that break the fixes were all caught. On the boards `no_key_on_stack` first failed with clang: the test found its own copy of the key, which clang keeps in registers there. It now holds the key in a changed form only.
 
+## Runs of 2026-12-30 (ppc64 and aarch64)
+
+Tests only, with the final code (up to #12), gcc and clang each: `make test` with `-O2`, `-O3` and `-Os`, `make sanitize` and `make tsan` (with musl the last two with clang only). Everything passed.
+
+- The first runs on ppc64 (big-endian, ELFv1): a T1040 board (e5500, Linux 6.18), with Debian sid (glibc 2.44, gcc 16.2, clang 23.1.8) and Gentoo (musl 1.2.6, gcc 16.2.1, clang 23.1.8). `state_stored_last` (#11) first failed there: this kernel accepts `PTRACE_SINGLESTEP`, but does not stop the program, with or without this library. The test skips there now. The order of the two stores was read in the machine code instead: right with gcc and clang at `-O1`, `-O2`, `-O3` and `-Os`; without the fix, wrong with gcc at `-O2` and `-O3`.
+- aarch64: the Chromebook of 2026-12-27, with the same systems and compilers. `state_stored_last` passes there, and still fails with the two stores swapped.
+- `entropy_fail_pid1` skipped in all of them (no new PID namespace could be made).
+
 ## Methods
 
 - **Manual review** of all compiled code.
