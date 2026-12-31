@@ -2,13 +2,13 @@
 
 Date: 2026-11-29. Scope: everything that is compiled into the library.
 
-- **Upstream OpenBSD code, unmodified**, in `upstream/`:
+- **Upstream OpenBSD code**, in `upstream/`, unmodified except for `A4 FIX (#9)` in the first:
   - `arc4random.c` rev 1.58
   - `arc4random_uniform.c` rev 1.3
   - `chacha_private.h` rev 1.3
 - **Port code**: `compat/arc4random.h`, `arc4random_port.c` and `include/arc4random.h`.
 
-Result: **no vulnerabilities were found in the upstream code**. The port had two bugs (#1, #4), now fixed, and gained four hardening changes (#2, #3, #5, #6). Fixes are marked `A4 FIX (#n)` in the source, and each has a test that fails without it. Nothing was changed in `upstream/`, and nothing was sent to OpenBSD.
+Result: the port had two bugs (#1, #4), now fixed, and gained six hardening changes (#2, #3, #5 to #8). **One bug was found in the upstream code** (#9, on 2026-12-29), and is fixed here; the first review had missed it. Fixes are marked `A4 FIX (#n)` in the source, and each has a test that fails without it. Nothing was sent to OpenBSD.
 
 ## Findings
 
@@ -20,11 +20,14 @@ Result: **no vulnerabilities were found in the upstream code**. The port had two
 | 4 | port (`_getentropy_fail`) | medium (predictable output) | fixed | **With no entropy, PID 1 of a PID namespace still got numbers.** When `getentropy()` fails, the port's `_getentropy_fail()` only did `raise(SIGKILL)`. Linux drops a SIGKILL that the init process of a PID namespace (a container's first process, `unshare -p -f`, a sandbox) sends itself, so the call returned, and upstream's `_rs_stir()` went on to key ChaCha from its uninitialised seed buffer: stack leftovers. With ASLR off, three runs printed the same numbers. It needs both a failing `getentropy()` (no `getrandom(2)`: a kernel before 3.17, or a seccomp filter that refuses it) and PID 1. The fix: `abort()` after the `raise()`, which never returns (where SIGABRT is dropped too, the C library ends with a fault, which the kernel always delivers). Test: `entropy_fail_pid1`, which makes new user and PID namespaces and skips, with a note, where it cannot (red before the fix with glibc and musl, both builds; also red with `raise(SIGABRT)` in place of `abort()`). The existing `entropy_fail` passed throughout: its runner forks, so it never ran as PID 1. Found in the review of 2026-12-17. |
 | 5 | port (`_rs_atfork_child`) | low (hardening) | fixed | **Without `MADV_WIPEONFORK`, every fork child kept its parent's key until its first draw.** On kernels before 4.14 the atfork child handler only marked the state for replacement, and `_rs_forkdetect()` zeroed it at the child's first call. Until then the child held the parent's ChaCha key and buffered keystream, from which the parent's next output can be computed, readable in the child's memory or its core dump. The handler now zeroes the state at once, as the kernel's wipe would; the check at the first call stays, for raw clones. Found while porting the same fix from obsdmalloc (its OBM FIX #26, 2026-12-22, red on Solaris). Test `fork_state_cleared` (red in the `_nowipe` build before). |
 | 6 | build | low (hardening) | fixed | **The library was built without the CPU's branch protection.** OpenBSD builds its libc, arc4random included, with landing pads for indirect branches and checked return addresses. The build now adds the nearest that gcc and clang offer, where they accept it: `-fcf-protection=full` on x86_64, `-mbranch-protection=standard` on aarch64 (`make HARDEN=0` builds without). Processors without support ignore it. A program gets x86_64's shadow stack only if every library it loads is built for it, so this one could have kept it off. Test: `check_branch_protection` (`tests/check_branch.sh`). |
+| 7 | upstream (`chacha_encrypt_bytes`) | low (hardening) | fixed | **The key stayed on the stack.** ChaCha's function leaves the key words in its dead stack frame, where a later disclosure of stack memory in the same thread, a fork child or a core dump could show them, and with them the output up to the next refill. The first reviews had only noted this. The stack below is now cleared after every run. Taken over from obsdmalloc (its OBM FIX #51). Test: `no_key_on_stack` (96 words found by 20 draws before). |
+| 8 | port (`_rs_allocate`), upstream (`rs_have`) | low (hardening) | fixed | **The state had no guard pages, and its count was not checked.** OpenBSD's kernel places every mapping at random; Linux puts the program's next one right below the last, so an overflow or over-read of the program's own buffer could reach the key, or the count `rs_have`, which says where the next bytes are read and then cleared: overwritten, it made the next call clear memory at an address of the attacker's choice. The state now lies between two inaccessible pages, and a count that cannot be right kills the process. Taken over from obsdmalloc (its OBM FIX #52). Tests: `state_guarded`, `state_spoiled`, `state_spoiled_buf`. |
+| 9 | upstream (`arc4random`, `arc4random_buf`) | medium (repeated or predictable output) | fixed | **A child forked by a signal handler in the middle of a call could repeat its parent's random bytes, or worse.** The handler interrupts `arc4random()`, calls `fork()`, and the child returns from the handler into the interrupted call. If that was just taking a new seed, the child put its parent's seed into its own state: parent and child then drew the same bytes (reproduced: identical output). If it was handing out bytes, the child went on with a state that the kernel had zeroed meanwhile: the rest of the call came from a known key, `rs_have` wrapped below zero, so that memory after the buffer was handed out and cleared (reproduced: a crash), and `rs_count` could wrap too, by reading, so that the child would never have taken a seed of its own. A child that execs, exits, or stays in the handler was never affected, and a signal must arrive within microseconds. OpenBSD's code has the same gap (`MAP_INHERIT_ZERO` clears the state, not what the interrupted code holds); by reading, not tried there. Now each call notices at its end that it is running in a new child, throws the state and the bytes away, and draws again. Tests: `fork_in_seed`, `fork_in_reseed`, `fork_in_draw`, each also with a raw `clone` (`_raw`), and with a handler that draws itself (`_nested`). Found on 2026-12-29 while looking at OBM FIX #75 of obsdmalloc, which refuses such a `fork()`. |
 | — | tests only | — | fixed | A data race on the stop flag in `fork_threads` (`volatile` replaced with `atomic_int`), found by TSan. A file and memory leak on an error path of the fuzzer's replay, found by scan-build. `link_test` (2026-12-17) checked the functions' addresses, which in a program not built as PIE (Rocky Linux's default) are stubs in the program, so it failed there with the library working; it now checks where the calls bind (`dlsym(RTLD_NEXT)`). |
 
-## Upstream code: reviewed, no vulnerability
+## Upstream code: reviewed
 
-These items were checked by hand, then confirmed by fuzzing against an independent model (see Methods).
+These items were checked by hand, then confirmed by fuzzing against an independent model (see Methods). They hold for a call that runs from its start to its end in one process; for one that a `fork()` cuts in two see #9.
 
 - **Keystream accounting** (`rs_have`, `rs_count`, `_rs_random_buf`, `_rs_random_u32`): no out-of-bounds access, and no reuse of keystream. Every returned byte equals the specification's ChaCha20 keystream, and the state matches the model after every call.
 - **Backtracking resistance**: returned keystream is zeroed at once. The key is replaced (`_rs_init` from fresh keystream) on every 1 KiB refill, and the seed is erased with `explicit_bzero`. Both are covered by tests.
@@ -55,7 +58,7 @@ The first run on aarch64 (an 8-core Chromebook, Linux, 4K pages, 48-bit addresse
 
 Also noted, not changed:
 
-- **Key material left on the stack.** `chacha_encrypt_bytes()` keeps the key words in local variables (`j4`..`j11`) that it does not clear, so a later stack disclosure in the same thread could reveal a recent key, and with it the output until the next refill (at most 1 KiB, as the key changes on every refill). The same as upstream and as OpenBSD's own libc.
+- **Key material left on the stack** (fixed since, #7). `chacha_encrypt_bytes()` keeps the key words in local variables (`j4`..`j11`) that it does not clear, so a later stack disclosure in the same thread could reveal a recent key, and with it the output until the next refill (at most 1 KiB, as the key changes on every refill). The same as upstream and as OpenBSD's own libc.
 - **Snapshots and clones of a whole process or VM** (CRIU, VM snapshot restore) repeat the stream, since nothing tells the generator. The same as upstream. Linux 6.11+'s vDSO `getrandom()` handles VM forks; this library does not use it.
 - **Not locked in memory.** The state is not `mlock`ed and can be swapped out, as on OpenBSD.
 
@@ -77,6 +80,14 @@ Tests only, no new review: the first recorded run of #4 and #5 on aarch64, at 91
 - `make gnu-test` and `make llvm-test` passed in both. `entropy_fail_pid1` (#4) skips in a chroot, where the kernel allows no new user namespaces, so it was run apart, outside a chroot: it passes in both builds, with both compilers, on both C libraries.
 - The suite under ASan+UBSan (`make sanitize`) and under TSan (`make tsan`), with ASLR on, passed with both compilers on Debian and with clang on Alpine, where clang's TSan does run, unlike on Void. Alpine's gcc has no sanitizer runtimes.
 - The differential fuzzer found nothing, 60 s for each run: the built-in driver under ASan+UBSan (gcc and clang on Debian, clang on Alpine) and under trapping UBSan (gcc on Alpine); libFuzzer with ASan+UBSan and with MemorySanitizer (clang, on both). On Alpine, libFuzzer ends with a LeakSanitizer report of 56 bytes from its own memory-watching thread (`fuzzer::StartRssThread`), which was suppressed by name.
+
+## Review of 2026-12-29
+
+Three findings, #7 to #9, from comparing this code with the review of obsdmalloc's generator. Checked and not needed here: the lock cannot fail on Linux (a default mutex); Linux passes `MADV_DONTDUMP` on to fork children, which Solaris does not. Not done: sealing the state's mapping with `mseal(2)`, as obsdmalloc does. A sandbox set up before the first call may kill the process for a system call it does not know, and a library for any program must not risk that.
+
+Cost: `arc4random()` takes 16 ns instead of 10, `arc4random_buf()` of 32 bytes 60 ns instead of 55 (i5-12400 under VirtualBox, gcc and clang).
+
+Run on Debian 13 (glibc 2.41) and Alpine 3.25 (musl 1.2.6), x86_64: `make gnu-test` and `make llvm-test` on both, `make sanitize` with gcc and `make tsan` with clang on Debian. Under TSan the two `fork_in_draw` tests that call the C library's `fork()` in a signal handler are skipped: TSan reports any such call. Each fix was broken on purpose (eight changes), with and without the kernel's wipe: all were caught.
 
 ## Methods
 

@@ -16,7 +16,7 @@
 
 /*
  * The whole library is this one translation unit: OpenBSD's arc4random.c
- * and arc4random_uniform.c, unmodified, built for Linux.
+ * (with one fix, A4 FIX #9) and arc4random_uniform.c, built for Linux.
  *
  * upstream/arc4random.c does #include "arc4random.h" for its OS glue (on
  * OpenBSD: minherit(MAP_INHERIT_ZERO) and libc's thread locks).  That

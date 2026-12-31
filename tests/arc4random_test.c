@@ -32,6 +32,29 @@
 #define KEYSTREAM_ONLY
 #include "../upstream/chacha_private.h"
 
+#if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_THREAD__)
+#define SANITIZED	1
+#elif defined(__has_feature)
+#if __has_feature(address_sanitizer) || __has_feature(thread_sanitizer) || \
+    __has_feature(memory_sanitizer)
+#define SANITIZED	1
+#endif
+#endif
+#ifndef SANITIZED
+#define SANITIZED	0
+#endif
+#if defined(__SANITIZE_THREAD__)
+#define UNDER_TSAN	1
+#elif defined(__has_feature)
+#if __has_feature(thread_sanitizer)
+#define UNDER_TSAN	1
+#endif
+#endif
+#ifndef UNDER_TSAN
+#define UNDER_TSAN	0
+#endif
+#define EXIT_SKIP	77
+
 #ifndef MADV_WIPEONFORK
 #define MADV_WIPEONFORK	18
 #endif
@@ -42,8 +65,13 @@
 int	arc4random_port_wipeonfork(void);
 const void *arc4random_port_rsx(size_t *);
 void	*arc4random_port_set_rsx(void *);
+void	*arc4random_port_rs(void);
 
-/* upstream/arc4random.c's struct _rsx, for the white-box tests */
+/* upstream/arc4random.c's struct _rs and _rsx, for the white-box tests */
+struct rs_view {
+	size_t		have;		/* valid bytes at the end of buf */
+	size_t		count;		/* bytes until the next seed */
+};
 struct rsx_view {
 	chacha_ctx	chacha;
 	unsigned char	buf[16 * 64];
@@ -78,6 +106,7 @@ rsx_view(void)
  */
 static volatile unsigned entropy_calls;
 static volatile int entropy_fail;
+static void (*volatile entropy_hook)(void);	/* called once, with the seed */
 
 int
 arc4test_getentropy(void *buf, size_t len)
@@ -87,7 +116,15 @@ arc4test_getentropy(void *buf, size_t len)
 		errno = EIO;
 		return -1;
 	}
-	return getentropy(buf, len);
+	if (getentropy(buf, len) != 0)
+		return -1;
+	if (entropy_hook != NULL) {
+		void (*f)(void) = entropy_hook;
+
+		entropy_hook = NULL;
+		f();
+	}
+	return 0;
 }
 
 /* ------------------------------------------------------------------ */
@@ -784,6 +821,303 @@ t_entropy_fail_pid1(void)
 /* Runner                                                             */
 /* ------------------------------------------------------------------ */
 
+/*
+ * A4 FIX (#9): fork() in a signal handler that interrupted a draw.  The child
+ * returns into the draw, which goes on where it was, on a state that the
+ * kernel or the child handler has cleared meanwhile.  Here the "handler" runs
+ * at an exact point: while a new seed is on its way into the state, or (from
+ * SIGSEGV, at the caller's buffer) between reading the state and updating it.
+ */
+static pid_t (*mid_forker)(void);
+static volatile pid_t mid_child = -1;
+static char *mid_page;
+static size_t mid_len;
+
+static void
+mid_fork(void)
+{
+	mid_child = mid_forker();
+}
+
+static void
+mid_fault(int sig)
+{
+	(void)sig;
+	if (mprotect(mid_page, mid_len, PROT_READ | PROT_WRITE) != 0)
+		_exit(9);
+	mid_fork();
+}
+
+enum { MID_LEN = 3 * 65536 };
+
+struct mid_report {
+	unsigned char	drawn[MID_LEN];	/* by the interrupted draw */
+	unsigned char	next[32];
+	unsigned	reseeds;
+	size_t		have, count;
+};
+
+static void
+check_fork_in_draw(pid_t (*forker)(void), int in_seed)
+{
+	static struct mid_report mine, childs;
+	static unsigned char zero[MID_LEN];
+	struct sigaction sa;
+	const struct rs_view *rs;
+	unsigned before;
+	pid_t pid;
+	int fds[2];
+	size_t i;
+
+	if (UNDER_TSAN && !in_seed)
+		exit(EXIT_SKIP);	/* it reports any fork() in a handler */
+	CHECK(pipe(fds) == 0);
+	mid_forker = forker;
+	mid_len = MID_LEN;
+	mid_page = mmap(NULL, mid_len, in_seed ? PROT_READ | PROT_WRITE :
+	    PROT_NONE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(mid_page != MAP_FAILED);
+	if (in_seed)
+		entropy_hook = mid_fork;
+	else {
+		(void)arc4random();		/* there is a state */
+		memset(&sa, 0, sizeof(sa));
+		sa.sa_handler = mid_fault;
+		sa.sa_flags = SA_RESETHAND;	/* never a chain of forks */
+		CHECK(sigaction(SIGSEGV, &sa, NULL) == 0);
+	}
+	before = entropy_calls;
+	arc4random_buf(mid_page, mid_len);
+	signal(SIGSEGV, SIG_DFL);
+	CHECK(mid_child != -1);
+	memcpy(mine.drawn, mid_page, mid_len);
+	mine.reseeds = entropy_calls - before;
+	arc4random_buf(mine.next, sizeof(mine.next));
+	rs = arc4random_port_rs();
+	mine.have = rs->have;
+	mine.count = rs->count;
+	if (mid_child == 0) {
+		write_all(fds[1], &mine, sizeof(mine));
+		_exit(0);
+	}
+	close(fds[1]);
+	read_all(fds[0], &childs, sizeof(childs));
+	close(fds[0]);
+	pid = mid_child;
+	wait_ok(pid);
+	CHECK(memcmp(mine.drawn, childs.drawn, MID_LEN) != 0);
+	for (i = 0; i + 32 <= MID_LEN; i += 32) {
+		/* not the parent's bytes, and nothing known from a cleared key */
+		CHECK(memcmp(mine.drawn + i, childs.drawn + i, 32) != 0);
+		CHECK(memcmp(childs.drawn + i, zero, 32) != 0);
+	}
+	CHECK(memcmp(mine.next, childs.next, sizeof(mine.next)) != 0);
+	CHECK(childs.reseeds >= (in_seed ? 2u : 1u));	/* its own seed */
+	CHECK(childs.have <= sizeof(((struct rsx_view *)0)->buf));
+	CHECK(childs.count <= 2 * 1024 * 1024);
+}
+
+static void
+t_fork_in_seed(void)
+{
+	check_fork_in_draw(fork, 1);
+}
+
+static void
+t_fork_in_seed_raw(void)
+{
+	check_fork_in_draw(raw_fork, 1);
+}
+
+static void
+t_fork_in_reseed(void)
+{
+	struct rs_view *rs;
+
+	(void)arc4random();
+	rs = arc4random_port_rs();
+	rs->count = 0;			/* time for a new seed */
+	check_fork_in_draw(fork, 1);
+}
+
+static void
+t_fork_in_reseed_raw(void)
+{
+	struct rs_view *rs;
+
+	(void)arc4random();
+	rs = arc4random_port_rs();
+	rs->count = 0;
+	check_fork_in_draw(raw_fork, 1);
+}
+
+static void
+t_fork_in_draw(void)
+{
+	check_fork_in_draw(fork, 0);
+}
+
+static void
+t_fork_in_draw_raw(void)
+{
+	check_fork_in_draw(raw_fork, 0);
+}
+
+/*
+ * The same when the handler's child draws itself, before it returns into the
+ * interrupted draw: that one must still notice.
+ */
+static pid_t
+fork_and_draw(void)
+{
+	unsigned char b[16];
+	pid_t pid = fork();
+
+	if (pid == 0)
+		arc4random_buf(b, sizeof(b));
+	return pid;
+}
+
+static void
+t_fork_in_draw_nested(void)
+{
+	check_fork_in_draw(fork_and_draw, 0);
+}
+
+static void
+t_fork_in_seed_nested(void)
+{
+	check_fork_in_draw(fork_and_draw, 1);
+}
+
+/* 1 if the byte cannot be read */
+static int
+unreadable(const volatile void *p)
+{
+	int fds[2], r;
+
+	CHECK(pipe(fds) == 0);
+	r = write(fds[1], (const void *)p, 1) < 0 && errno == EFAULT;
+	close(fds[0]);
+	close(fds[1]);
+	return r;
+}
+
+/*
+ * A4 FIX (#8): a guard page on each side of the state.  Without them it lay
+ * where the kernel put it, on Linux right below the program's last mapping:
+ * an overflow or over-read there reached the key.
+ */
+static void
+t_state_guarded(void)
+{
+	uintptr_t p, pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+	size_t len;
+	char *around;
+
+	/* something of the program's right above and below, if possible */
+	around = mmap(NULL, 4 * pg, PROT_READ | PROT_WRITE,
+	    MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+	CHECK(around != MAP_FAILED);
+	(void)arc4random();
+	p = (uintptr_t)arc4random_port_rsx(&len) & ~(pg - 1);
+	CHECK(!unreadable((void *)p));
+	CHECK(unreadable((void *)(p - 1)));
+	p = ((uintptr_t)arc4random_port_rsx(&len) + len + pg - 1) & ~(pg - 1);
+	CHECK(unreadable((void *)p));
+}
+
+/*
+ * A4 FIX (#8): the count of bytes left says where the next ones are read and
+ * then cleared.  Overwritten, it must end the program, not clear memory
+ * somewhere else.
+ */
+static void
+t_state_spoiled(void)
+{
+	struct rs_view *rs;
+
+	(void)arc4random();
+	rs = arc4random_port_rs();
+	rs->have = sizeof(((struct rsx_view *)0)->buf) + 64;
+	(void)arc4random();
+}
+
+static void
+t_state_spoiled_buf(void)
+{
+	struct rs_view *rs;
+	unsigned char b[64];
+
+	(void)arc4random();
+	rs = arc4random_port_rs();
+	rs->have = (size_t)0 - 4096;
+	arc4random_buf(b, sizeof(b));
+}
+
+/*
+ * A4 FIX (#7): the generator left its key on the stack, below its caller's
+ * frame.  Look for it there after every draw that changed the key.
+ */
+enum { DEAD_WORDS = 4096 };
+static uint32_t dead_stack[DEAD_WORDS];
+
+static __attribute__((__noinline__)) void
+clear_dead_stack(void)
+{
+	volatile uint32_t w[DEAD_WORDS + 1024];
+	int i;
+
+	for (i = 0; i < DEAD_WORDS + 1024; i++)
+		w[i] = 0;
+	(void)w[0];
+}
+
+static __attribute__((__noinline__)) void
+draw_and_look(void *buf, size_t n)
+{
+	volatile uint32_t *sp;
+	int i;
+
+	arc4random_buf(buf, n);
+	sp = (volatile uint32_t *)((uintptr_t)__builtin_frame_address(0) &
+	    ~(uintptr_t)15) - DEAD_WORDS;
+	for (i = 0; i < DEAD_WORDS; i++)
+		dead_stack[i] = sp[i];
+}
+
+static void
+t_no_key_on_stack(void)
+{
+	unsigned char out[700];
+	u32 key[2][8];
+	int i, j, k, w, found = 0;
+
+	if (SANITIZED)
+		exit(EXIT_SKIP);	/* it reads below the stack pointer */
+	(void)arc4random();
+	for (i = 0; i < 20; i++) {
+		if (i % 5 == 0)		/* a new seed, too */
+			((struct rs_view *)arc4random_port_rs())->count = 0;
+		memcpy(key[0], &rsx_view()->chacha.input[4], sizeof(key[0]));
+		clear_dead_stack();
+		draw_and_look(out, sizeof(out));
+		memcpy(key[1], &rsx_view()->chacha.input[4], sizeof(key[1]));
+		for (k = 0; k < 2; k++)
+			for (w = 0; w < 8; w++)
+				for (j = 0; j < DEAD_WORDS; j++)
+					if (key[k][w] != 0 &&
+					    dead_stack[j] == key[k][w]) {
+						found++;
+						break;
+					}
+	}
+	if (found != 0)
+		fprintf(stderr, "%d words of the generator's keys left on "
+		    "the stack by 20 draws\n", found);
+	CHECK(found == 0);
+}
+
 static const struct test {
 	const char	*name;
 	void		(*fn)(void);
@@ -806,6 +1140,18 @@ static const struct test {
 	{ "fork_torn_init",	t_fork_torn_init,	0 },
 	{ "fork_state_cleared",	t_fork_state_cleared,	0 },
 	{ "not_in_core_dumps",	t_not_in_core_dumps,	0 },
+	{ "fork_in_seed",	t_fork_in_seed,		0 },
+	{ "fork_in_seed_raw",	t_fork_in_seed_raw,	0 },
+	{ "fork_in_seed_nested", t_fork_in_seed_nested,	0 },
+	{ "fork_in_reseed",	t_fork_in_reseed,	0 },
+	{ "fork_in_reseed_raw",	t_fork_in_reseed_raw,	0 },
+	{ "fork_in_draw",	t_fork_in_draw,		0 },
+	{ "fork_in_draw_raw",	t_fork_in_draw_raw,	0 },
+	{ "fork_in_draw_nested", t_fork_in_draw_nested,	0 },
+	{ "state_guarded",	t_state_guarded,	0 },
+	{ "state_spoiled",	t_state_spoiled,	SIGKILL },
+	{ "state_spoiled_buf",	t_state_spoiled_buf,	SIGKILL },
+	{ "no_key_on_stack",	t_no_key_on_stack,	0 },
 	{ "entropy_fail",	t_entropy_fail,		SIGKILL },
 	{ "entropy_fail_pid1",	t_entropy_fail_pid1,	0 },
 };
@@ -827,6 +1173,11 @@ run(const struct test *t, const char *self)
 	}
 	if (waitpid(pid, &st, 0) != pid)
 		return 0;
+	if (WIFEXITED(st) && WEXITSTATUS(st) == EXIT_SKIP)
+		return 2;
+	if (WIFSIGNALED(st) && WTERMSIG(st) != t->signal)
+		fprintf(stderr, "%s: killed by signal %d\n", t->name,
+		    WTERMSIG(st));
 	if (t->signal == 0)
 		return WIFEXITED(st) && WEXITSTATUS(st) == 0;
 	return WIFSIGNALED(st) && WTERMSIG(st) == t->signal;
@@ -857,6 +1208,7 @@ main(int argc, char *argv[])
 		int ok = run(&tests[i], "/proc/self/exe");
 
 		printf("%s%-24s %s\n", label ? label : "", tests[i].name,
+		    ok == 2 ? "skipped (not under a sanitizer)" :
 		    ok ? "ok" : "FAIL");
 		if (!ok)
 			failures++;

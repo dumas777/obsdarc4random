@@ -149,19 +149,24 @@ _rs_random_buf(void *_buf, size_t n)
 {
 	u_char *buf = (u_char *)_buf;
 	u_char *keystream;
-	size_t m;
+	size_t m, have;
 
 	_rs_stir_if_needed(n);
 	while (n > 0) {
-		if (rs->rs_have > 0) {
-			m = minimum(n, rs->rs_have);
-			keystream = rsx->rs_buf + sizeof(rsx->rs_buf)
-			    - rs->rs_have;
+		/*
+		 * A4 FIX (#9): read once.  If a signal handler forks here, the
+		 * child finds 0 there when it returns, and "rs_have -= m" made
+		 * that wrap round.  (The rest is in _ARC4_UNLOCK.)
+		 */
+		have = *(volatile size_t *)&rs->rs_have;
+		if (have > 0) {
+			m = minimum(n, have);
+			keystream = rsx->rs_buf + sizeof(rsx->rs_buf) - have;
 			memcpy(buf, keystream, m);
 			memset(keystream, 0, m);
 			buf += m;
 			n -= m;
-			rs->rs_have -= m;
+			rs->rs_have = have - m;
 		}
 		if (rs->rs_have == 0)
 			_rs_rekey(NULL, 0);
@@ -172,14 +177,16 @@ static inline void
 _rs_random_u32(uint32_t *val)
 {
 	u_char *keystream;
+	size_t have;
 
 	_rs_stir_if_needed(sizeof(*val));
-	if (rs->rs_have < sizeof(*val))
+	/* A4 FIX (#9): read once, and look again after a wipe */
+	while ((have = *(volatile size_t *)&rs->rs_have) < sizeof(*val))
 		_rs_rekey(NULL, 0);
-	keystream = rsx->rs_buf + sizeof(rsx->rs_buf) - rs->rs_have;
+	keystream = rsx->rs_buf + sizeof(rsx->rs_buf) - have;
 	memcpy(val, keystream, sizeof(*val));
 	memset(keystream, 0, sizeof(*val));
-	rs->rs_have -= sizeof(*val);
+	rs->rs_have = have - sizeof(*val);
 }
 
 uint32_t

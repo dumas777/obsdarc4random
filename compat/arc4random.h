@@ -38,13 +38,17 @@
  * whose own prepare handler needs a lock that a thread holds while calling
  * arc4random.  The child never uses whatever the parent's threads left
  * half-written, because the state is zeroed (kernel, child handler or
- * _rs_forkdetect) before its first use there.
+ * _rs_forkdetect) before its first use there.  What the forking thread
+ * itself was in the middle of (fork() in a signal handler) is thrown away
+ * and drawn again: see _ARC4_LOCK.
  */
 #include <sys/mman.h>
 
 #include <pthread.h>
 #include <signal.h>
+#include <stdint.h>
 #include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
 
 #ifndef MADV_WIPEONFORK
@@ -55,26 +59,130 @@
 #endif
 
 static pthread_mutex_t arc4random_mtx = PTHREAD_MUTEX_INITIALIZER;
-#define _ARC4_LOCK()		pthread_mutex_lock(&arc4random_mtx)
-#define _ARC4_UNLOCK()		pthread_mutex_unlock(&arc4random_mtx)
 
 static int	rs_wipeonfork;		/* the kernel zeroes state in children */
 static pid_t	rs_pid;			/* fallback: owner of the state */
 static volatile sig_atomic_t rs_forked;	/* fallback: atfork child ran */
 
+/*
+ * A4 FIX (#9): a signal handler can interrupt a draw and call fork() (or
+ * _Fork(), or clone), and its child then returns into the draw, half-way.
+ * With OpenBSD's code the child
+ * - put the seed that its parent had just fetched into its own state, and so
+ *   drew the same random bytes as its parent from then on, or
+ * - went on with the state that the kernel or the child handler had zeroed
+ *   meanwhile: a known key, or counts that wrapped round below zero, so that
+ *   it read and cleared memory outside rs_buf, or never took a new seed.
+ * So such a child throws the state and what it has drawn away, and draws
+ * again.  It finds out at the end of the draw: the number of the draw, kept
+ * with the state, is gone where the kernel wiped it; the child handler
+ * counts; and without a wipe, or before there is a state, the pid tells.
+ * All three are remembered on the stack of the draw itself, because the
+ * handler may draw as well before it returns.
+ */
+struct a4_draw {
+	uint64_t	nr;
+	unsigned	forks;
+	pid_t		pid;		/* 0: rs_draw tells */
+};
+static volatile uint64_t *rs_draw;	/* next to the state: this draw's nr */
+static uint64_t	rs_draws;
+static volatile unsigned rs_forks;	/* how often the child handler ran */
+static volatile sig_atomic_t rs_drawing; /* rs_drawer is in a draw */
+static pthread_t rs_drawer;
+
+static void
+a4_draw_begin(struct a4_draw *d)
+{
+	pthread_mutex_lock(&arc4random_mtx);
+	rs_drawer = pthread_self();
+	rs_drawing = 1;
+	d->forks = rs_forks;
+	d->nr = ++rs_draws;
+	if (rs_wipeonfork && rs_draw != NULL) {
+		d->pid = 0;
+		*rs_draw = d->nr;
+	} else
+		d->pid = getpid();
+}
+
+/* 1: we are such a child; again */
+static int
+a4_draw_end(const struct a4_draw *d)
+{
+	int handled = d->forks != rs_forks;
+
+	if (!handled && (d->pid != 0 ? d->pid == getpid() :
+	    *rs_draw == d->nr)) {
+		rs_drawing = 0;
+		pthread_mutex_unlock(&arc4random_mtx);
+		return 0;
+	}
+	if (handled)			/* the handler made the lock anew */
+		pthread_mutex_lock(&arc4random_mtx);
+	if (rs != NULL)
+		memset(rs, 0, sizeof(*rs));
+	if (rsx != NULL)
+		memset(rsx, 0, sizeof(*rsx));
+	rs_drawing = 0;
+	pthread_mutex_unlock(&arc4random_mtx);
+	return 1;
+}
+
+/* what upstream's functions have between these two is done again if needed */
+#define _ARC4_LOCK()	struct a4_draw a4_draw; do { a4_draw_begin(&a4_draw)
+#define _ARC4_UNLOCK()	} while (a4_draw_end(&a4_draw))
+
+/*
+ * A4 FIX (#7): OpenBSD's ChaCha leaves the key it was given on the stack,
+ * below its caller's frame, and nothing ever cleared it: there it stayed for
+ * whoever could read the stack, a fork child, or a core dump, although the
+ * state itself is kept from both.  Neither function may become part of its
+ * caller, or the two would not use the same part of the stack.
+ */
+static __attribute__((__noinline__)) void
+a4_chacha_blocks(chacha_ctx *x, const u_char *m, u_char *c, uint32_t bytes)
+{
+	chacha_encrypt_bytes(x, m, c, bytes);
+}
+
+static __attribute__((__noinline__)) void
+a4_clear_stack(void)
+{
+	unsigned char b[1024];
+
+	explicit_bzero(b, sizeof(b));
+}
+
+static void
+a4_chacha(chacha_ctx *x, const u_char *m, u_char *c, uint32_t bytes)
+{
+	a4_chacha_blocks(x, m, c, bytes);
+	a4_clear_stack();
+}
+#define chacha_encrypt_bytes	a4_chacha
+
 static void
 _rs_atfork_child(void)
 {
+	int ours = rs_drawing && pthread_equal(rs_drawer, pthread_self());
+
 	rs_forked = 1;
+	rs_forks++;
 	/*
 	 * A4 FIX (#1): if another thread was setting the state up when we
 	 * forked, the child may see rs without rsx (the stores are not
 	 * ordered).  Forget the half-made state; the next call maps a new
 	 * one.  The orphaned page is not freed: this child may not own it.
+	 * If it was this thread, it goes on with that when the signal handler
+	 * that called fork() returns (A4 FIX #9): leave it.
 	 */
 	if (rs == NULL || rsx == NULL) {
-		rs = NULL;
-		rsx = NULL;
+		if (!ours) {
+			rs = NULL;
+			rsx = NULL;
+			rs_draw = NULL;
+		}
 	} else {
 		/*
 		 * A4 FIX (#5), hardening: zero a whole state here and now, as
@@ -87,6 +195,8 @@ _rs_atfork_child(void)
 		memset(rs, 0, sizeof(*rs));
 		memset(rsx, 0, sizeof(*rsx));
 	}
+	if (!ours)
+		rs_drawing = 0;
 	/* reinitialise rather than unlock: the owner is not in this process */
 	pthread_mutex_init(&arc4random_mtx, NULL);
 }
@@ -120,14 +230,29 @@ _getentropy_fail(void)
 static inline int
 _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 {
-	struct {
+	struct a4_state {
 		struct _rs rs;
 		struct _rsx rsx;
+		uint64_t draw;
 	} *p;
+	size_t pg = (size_t)sysconf(_SC_PAGESIZE);
+	size_t len = (sizeof(*p) + pg - 1) & ~(pg - 1);
+	char *area;
 
-	if ((p = mmap(NULL, sizeof(*p), PROT_READ|PROT_WRITE,
+	/*
+	 * A4 FIX (#8), hardening: with a guard page on each side.  OpenBSD's
+	 * kernel places every mapping at random; Linux puts the program's
+	 * next one right below this, from where an overflow reached the
+	 * counts and the key.
+	 */
+	if ((area = mmap(NULL, len + 2 * pg, PROT_NONE,
 	    MAP_ANON|MAP_PRIVATE, -1, 0)) == MAP_FAILED)
 		return (-1);
+	if (mprotect(area + pg, len, PROT_READ|PROT_WRITE) != 0) {
+		munmap(area, len + 2 * pg);
+		return (-1);
+	}
+	p = (struct a4_state *)(void *)(area + pg);
 	/*
 	 * A4 FIX (#2), hardening: keep the key out of core dumps.  Best
 	 * effort: an error only means the kernel predates Linux 3.4.
@@ -139,6 +264,7 @@ _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 #endif
 	rs_pid = getpid();
 	rs_forked = 0;
+	rs_draw = &p->draw;
 
 	*rsxp = &p->rsx;
 	*rsp = &p->rs;
@@ -150,7 +276,16 @@ _rs_forkdetect(void)
 {
 	pid_t pid;
 
-	if (rs_wipeonfork || rs == NULL)
+	if (rs == NULL)
+		return;
+	/*
+	 * A4 FIX (#8), hardening: rs_have says where the next bytes are read
+	 * and then cleared.  Overwritten, it made the next draw clear memory
+	 * anywhere.  There is no way on.
+	 */
+	if (rs->rs_have > sizeof(rsx->rs_buf))
+		_getentropy_fail();
+	if (rs_wipeonfork)
 		return;
 	pid = getpid();
 	if (rs_forked || pid != rs_pid) {
@@ -188,6 +323,15 @@ arc4random_port_rsx(size_t *lenp)
 	return rsx;
 }
 
+/* For the tests: the counts, to change them. */
+void	*arc4random_port_rs(void);
+
+void *
+arc4random_port_rs(void)
+{
+	return rs;
+}
+
 /* For the tests: replace rsx (to fake a half set-up state); returns it. */
 void	*arc4random_port_set_rsx(void *);
 
@@ -206,11 +350,11 @@ void	arc4random_port_wipe(void);
 void
 arc4random_port_wipe(void)
 {
-	_ARC4_LOCK();
+	pthread_mutex_lock(&arc4random_mtx);
 	if (rs != NULL) {
 		memset(rs, 0, sizeof(*rs));
 		memset(rsx, 0, sizeof(*rsx));
 	}
-	_ARC4_UNLOCK();
+	pthread_mutex_unlock(&arc4random_mtx);
 }
 #endif /* ARC4RANDOM_TEST_HOOKS */
