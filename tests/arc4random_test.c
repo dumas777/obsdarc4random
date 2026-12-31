@@ -14,6 +14,7 @@
 #define _GNU_SOURCE
 #include <sys/types.h>
 #include <sys/mman.h>
+#include <sys/ptrace.h>
 #include <sys/syscall.h>
 #include <sys/wait.h>
 #include <errno.h>
@@ -1083,6 +1084,86 @@ t_fork_while_clearing(void)
 }
 
 /*
+ * A4 FIX (#11): rs says that the state is there, so it must be stored last.
+ * Where the compiler stored it first, a child that a signal handler forked in
+ * between, and that drew in a fork handler, crashed.  The source cannot show
+ * the order, so step through the machine code with ptrace(2), from the last
+ * system call before the stores.
+ */
+void	arc4random_port_where(void *[2]);
+
+/* A child that stops before its first draw; -1 if it cannot be traced. */
+static pid_t
+traced_draw(void)
+{
+	pid_t pid = fork();
+	int st;
+
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (ptrace(PTRACE_TRACEME, 0, NULL, NULL) != 0)
+			_exit(1);
+		raise(SIGSTOP);
+		(void)arc4random();
+		_exit(0);
+	}
+	CHECK(waitpid(pid, &st, 0) == pid);
+	return WIFSTOPPED(st) ? pid : -1;
+}
+
+static int
+is_set(pid_t pid, void *where)
+{
+	long v;
+
+	errno = 0;
+	v = ptrace(PTRACE_PEEKDATA, pid, where, NULL);
+	CHECK(errno == 0);
+	return v != 0;
+}
+
+static void
+t_state_stored_last(void)
+{
+	void *w[2];
+	pid_t pid;
+	int st, i, stops = 0;
+
+	arc4random_port_where(w);
+	if ((pid = traced_draw()) == -1)
+		skip("ptrace(2) is not allowed here");
+	CHECK(!is_set(pid, w[0]) && !is_set(pid, w[1]));
+	do {				/* how many stops until it is there? */
+		CHECK(ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == 0);
+		CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st));
+		stops++;
+	} while (!is_set(pid, w[0]));
+	kill(pid, SIGKILL);
+	CHECK(waitpid(pid, &st, 0) == pid);
+
+	CHECK((pid = traced_draw()) != -1);
+	for (i = 1; i < stops; i++) {
+		CHECK(ptrace(PTRACE_SYSCALL, pid, NULL, NULL) == 0);
+		CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st));
+	}
+	CHECK(!is_set(pid, w[0]) && !is_set(pid, w[1]));
+	for (i = 0; !is_set(pid, w[0]); i++) {
+		if (ptrace(PTRACE_SINGLESTEP, pid, NULL, NULL) != 0) {
+			CHECK(i == 0);
+			kill(pid, SIGKILL);
+			skip("this kernel cannot step through a program");
+		}
+		CHECK(waitpid(pid, &st, 0) == pid && WIFSTOPPED(st));
+		CHECK(i < 100000);
+	}
+	st = is_set(pid, w[1]);
+	kill(pid, SIGKILL);
+	if (!st)
+		fprintf(stderr, "rs is stored before rsx\n");
+	CHECK(st);
+}
+
+/*
  * A4 FIX (#10): the first draw of all, by PID 1 of a PID namespace, and a
  * signal handler that makes a child which is PID 1 as well.  There was nothing
  * yet that the kernel could have wiped, so the child did not notice.
@@ -1354,6 +1435,7 @@ static const struct test {
 	{ "clearing_interrupted", t_clearing_interrupted, 0 },
 	{ "fork_while_clearing", t_fork_while_clearing,	0 },
 	{ "first_draw_pid1",	t_first_draw_pid1,	0 },
+	{ "state_stored_last",	t_state_stored_last,	0 },
 	{ "state_guarded",	t_state_guarded,	0 },
 	{ "state_spoiled",	t_state_spoiled,	SIGKILL },
 	{ "state_spoiled_buf",	t_state_spoiled_buf,	SIGKILL },

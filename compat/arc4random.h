@@ -76,7 +76,7 @@ static volatile sig_atomic_t rs_forked;	/* fallback: atfork child ran */
  * So such a child throws the state and what it has drawn away, and draws
  * again.  It finds out at the end of the draw: the number of the draw, kept
  * with the state, is gone where the kernel wiped it; the child handler
- * counts; and without a wipe, or before there is a state, the pid tells.
+ * counts; and without a wipe the pid tells.
  * All three are remembered on the stack of the draw itself, because the
  * handler may draw as well before it returns.
  */
@@ -114,6 +114,8 @@ arc4random_port_when_half_cleared(void (*f)(void))
  * whose child draws, in a fork handler for example, or which draws itself
  * although it must not.  That puts a new key and new counts there.  With the
  * key cleared last, the counts then vouched for a key and bytes of zeros.
+ * (No test notices if the barrier alone is missing: the tests' own call in
+ * between has the same effect.)
  */
 static void
 a4_forget(void)
@@ -312,6 +314,12 @@ _rs_allocate(struct _rs **rsp, struct _rsx **rsxp)
 	rs_draw = &p->draw;
 
 	*rsxp = &p->rsx;
+	/*
+	 * A4 FIX (#11): rs last, since it says that the rest is there: a
+	 * signal handler may fork a child here that draws.  gcc turned the
+	 * two round.
+	 */
+	__asm__ __volatile__("" : : : "memory");
 	*rsp = &p->rs;
 	return (0);
 }
@@ -368,6 +376,16 @@ arc4random_port_rsx(size_t *lenp)
 {
 	*lenp = sizeof(*rsx);
 	return rsx;
+}
+
+/* For the tests: where the pointers to the two parts of the state are. */
+void	arc4random_port_where(void *[2]);
+
+void
+arc4random_port_where(void *w[2])
+{
+	w[0] = &rs;
+	w[1] = &rsx;
 }
 
 /* For the tests: the counts, to change them. */
