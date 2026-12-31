@@ -756,6 +756,39 @@ t_entropy_fail(void)
 }
 
 /*
+ * A4 FIX (#12): the same in a child made past the C library's fork().  musl's
+ * raise() signals the thread ID that it remembers, there the parent's: the
+ * healthy parent was killed.
+ */
+static void
+t_entropy_fail_raw_child(void)
+{
+	pid_t pid, parent;
+	int st;
+
+	(void)arc4random();
+	/* one more process, to see how the parent ends */
+	parent = fork();
+	CHECK(parent >= 0);
+	if (parent == 0) {
+		pid = raw_fork();
+		if (pid == 0) {
+			entropy_fail = 1;
+			(void)arc4random();
+			_exit(1);
+		}
+		if (pid < 0 || waitpid(pid, &st, 0) != pid)
+			_exit(2);
+		_exit(WIFSIGNALED(st) && WTERMSIG(st) == SIGKILL ? 0 : 3);
+	}
+	CHECK(waitpid(parent, &st, 0) == parent);
+	if (st != 0)
+		fprintf(stderr, "the child's parent ended with status %#x\n",
+		    (unsigned)st);
+	CHECK(st == 0);
+}
+
+/*
  * A4 FIX (#4): the same as PID 1 of a PID namespace (a container's first
  * process, or unshare -p -f), which Linux keeps from killing itself:
  * raise(SIGKILL) returned there, and arc4random keyed ChaCha from an
@@ -1443,6 +1476,7 @@ static const struct test {
 	{ "state_spoiled_count", t_state_spoiled_count,	SIGKILL },
 	{ "no_key_on_stack",	t_no_key_on_stack,	0 },
 	{ "entropy_fail",	t_entropy_fail,		SIGKILL },
+	{ "entropy_fail_raw_child", t_entropy_fail_raw_child, 0 },
 	{ "entropy_fail_pid1",	t_entropy_fail_pid1,	0 },
 };
 #define NTESTS	(sizeof(tests) / sizeof(tests[0]))

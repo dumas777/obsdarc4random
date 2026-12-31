@@ -262,10 +262,15 @@ _rs_register_atfork(void)
 static inline void
 _getentropy_fail(void)
 {
-	raise(SIGKILL);
+	/*
+	 * A4 FIX (#12): not with raise().  musl's signals the thread ID that
+	 * it remembers, in a bare clone(2)'s child that of the parent's
+	 * thread, and SIGKILL ends all of the parent.
+	 */
+	kill(getpid(), SIGKILL);
 	/*
 	 * A4 FIX (#4): Linux drops a SIGKILL that PID 1 of a PID namespace (a
-	 * container's first process, unshare -p -f) sends itself, so raise()
+	 * container's first process, unshare -p -f) sends itself, so this
 	 * returned, and upstream's _rs_stir() keyed ChaCha from an
 	 * uninitialised buffer.  abort() never returns: where SIGABRT is
 	 * dropped too, the C library ends with a fault, which the kernel
