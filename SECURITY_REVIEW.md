@@ -108,7 +108,7 @@ Tests only, with the final code (up to #12), gcc and clang each: `make test` wit
 
 - The first runs on ppc64 (big-endian, ELFv1): a T1040 board (e5500, Linux 6.18), with Debian sid (glibc 2.44, gcc 16.2, clang 23.1.8) and Gentoo (musl 1.2.6, gcc 16.2.1, clang 23.1.8). `state_stored_last` (#11) first failed there: this kernel accepts `PTRACE_SINGLESTEP`, but does not stop the program, with or without this library. The test skips there now. The order of the two stores was read in the machine code instead: right with gcc and clang at `-O1`, `-O2`, `-O3` and `-Os`; without the fix, wrong with gcc at `-O2` and `-O3`.
 - aarch64: the Chromebook of 2026-12-27, with the same systems and compilers. `state_stored_last` passes there, and still fails with the two stores swapped.
-- `entropy_fail_pid1` skipped in all of them (no new PID namespace could be made).
+- `entropy_fail_pid1` ran on the board with glibc, and passed. In the chroots (musl on the board, both on the Chromebook) no new PID namespace can be made, and it skips.
 
 ## Methods
 
