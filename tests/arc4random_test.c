@@ -1269,6 +1269,23 @@ draw_and_look(void *buf, size_t n)
 		dead_stack[i] = sp[i];
 }
 
+/*
+ * The key, each word changed by KEY_MASK: otherwise the compiler may keep this
+ * test's own copy in registers, which the functions it calls then save on the
+ * stack (clang, on aarch64 and riscv64).
+ */
+#define KEY_MASK	0x5a5a5a5aU
+
+static __attribute__((__noinline__)) void
+masked_key(uint32_t *to)
+{
+	const volatile uint32_t *from = &rsx_view()->chacha.input[4];
+	int i;
+
+	for (i = 0; i < 8; i++)
+		to[i] = from[i] ^ KEY_MASK;
+}
+
 static void
 t_no_key_on_stack(void)
 {
@@ -1279,18 +1296,21 @@ t_no_key_on_stack(void)
 	if (SANITIZED)
 		skip("it reads below the stack pointer, which a sanitizer forbids");
 	(void)arc4random();
+	/* the dynamic linker saves registers when it binds a function */
+	draw_and_look(out, sizeof(out));
 	for (i = 0; i < 20; i++) {
 		if (i % 5 == 0)		/* a new seed, too */
 			((struct rs_view *)arc4random_port_rs())->count = 0;
-		memcpy(key[0], &rsx_view()->chacha.input[4], sizeof(key[0]));
+		masked_key(key[0]);
 		clear_dead_stack();
 		draw_and_look(out, sizeof(out));
-		memcpy(key[1], &rsx_view()->chacha.input[4], sizeof(key[1]));
+		masked_key(key[1]);
 		for (k = 0; k < 2; k++)
 			for (w = 0; w < 8; w++)
 				for (j = 0; j < DEAD_WORDS; j++)
-					if (key[k][w] != 0 &&
-					    dead_stack[j] == key[k][w]) {
+					if (key[k][w] != KEY_MASK &&
+					    (dead_stack[j] ^ KEY_MASK) ==
+					    key[k][w]) {
 						found++;
 						break;
 					}
