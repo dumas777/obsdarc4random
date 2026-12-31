@@ -89,7 +89,49 @@ static volatile uint64_t *rs_draw;	/* next to the state: this draw's nr */
 static uint64_t	rs_draws;
 static volatile unsigned rs_forks;	/* how often the child handler ran */
 static volatile sig_atomic_t rs_drawing; /* rs_drawer is in a draw */
-static pthread_t rs_drawer;
+static volatile pthread_t rs_drawer;	/* set before rs_drawing */
+
+#ifdef ARC4RANDOM_TEST_HOOKS
+/*
+ * For the tests: do() once, when the state is next cleared, between its two
+ * parts, as a signal handler might run there.
+ */
+void	arc4random_port_when_half_cleared(void (*)(void));
+static void (*a4_half_cleared)(void);
+
+void
+arc4random_port_when_half_cleared(void (*f)(void))
+{
+	a4_half_cleared = f;
+}
+#endif
+
+/*
+ * Throw the state away: the next draw takes a new seed.
+ *
+ * A4 FIX (#10): the key and the bytes first, the counts last, and never the
+ * other way round (hence the barrier).  A signal handler can come in between
+ * whose child draws, in a fork handler for example, or which draws itself
+ * although it must not.  That puts a new key and new counts there.  With the
+ * key cleared last, the counts then vouched for a key and bytes of zeros.
+ */
+static void
+a4_forget(void)
+{
+	if (rsx != NULL)
+		memset(rsx, 0, sizeof(*rsx));
+	__asm__ __volatile__("" : : : "memory");
+#ifdef ARC4RANDOM_TEST_HOOKS
+	if (a4_half_cleared != NULL) {
+		void (*f)(void) = a4_half_cleared;
+
+		a4_half_cleared = NULL;
+		f();
+	}
+#endif
+	if (rs != NULL)
+		memset(rs, 0, sizeof(*rs));
+}
 
 static void
 a4_draw_begin(struct a4_draw *d)
@@ -99,6 +141,13 @@ a4_draw_begin(struct a4_draw *d)
 	rs_drawing = 1;
 	d->forks = rs_forks;
 	d->nr = ++rs_draws;
+	/*
+	 * A4 FIX (#10): before the first seed is fetched, not after it, so
+	 * that there is something for the kernel to wipe: the pid does not
+	 * tell a child that is PID 1 of its namespace from a parent that is.
+	 */
+	if (rs == NULL && _rs_allocate(&rs, &rsx) == -1)
+		_exit(1);		/* as _rs_init() does */
 	if (rs_wipeonfork && rs_draw != NULL) {
 		d->pid = 0;
 		*rs_draw = d->nr;
@@ -120,10 +169,7 @@ a4_draw_end(const struct a4_draw *d)
 	}
 	if (handled)			/* the handler made the lock anew */
 		pthread_mutex_lock(&arc4random_mtx);
-	if (rs != NULL)
-		memset(rs, 0, sizeof(*rs));
-	if (rsx != NULL)
-		memset(rsx, 0, sizeof(*rsx));
+	a4_forget();
 	rs_drawing = 0;
 	pthread_mutex_unlock(&arc4random_mtx);
 	return 1;
@@ -192,8 +238,7 @@ _rs_atfork_child(void)
 		 * parent's key and buffered keystream until then, from which
 		 * the parent's next output follows.
 		 */
-		memset(rs, 0, sizeof(*rs));
-		memset(rsx, 0, sizeof(*rsx));
+		a4_forget();
 	}
 	if (!ours)
 		rs_drawing = 0;
@@ -202,8 +247,8 @@ _rs_atfork_child(void)
 }
 
 /*
- * Registered at load, so (handlers run in reverse order of registration)
- * it runs after the child handlers the program registers later.
+ * Registered at load: child handlers run in the order of their registration,
+ * so those that the program registers later find a cleared state, and may draw.
  */
 __attribute__((constructor))
 static void
@@ -281,9 +326,12 @@ _rs_forkdetect(void)
 	/*
 	 * A4 FIX (#8), hardening: rs_have says where the next bytes are read
 	 * and then cleared.  Overwritten, it made the next draw clear memory
-	 * anywhere.  There is no way on.
+	 * anywhere.  There is no way on.  A4 FIX (#10): nor if it counts
+	 * bytes that were used for the next key, or rs_count is more than a
+	 * new seed is good for: then none would be taken for a long time.
 	 */
-	if (rs->rs_have > sizeof(rsx->rs_buf))
+	if (rs->rs_have > sizeof(rsx->rs_buf) - KEYSZ - IVSZ ||
+	    rs->rs_count > 2 * REKEY_BASE)
 		_getentropy_fail();
 	if (rs_wipeonfork)
 		return;
@@ -292,8 +340,7 @@ _rs_forkdetect(void)
 		rs_forked = 0;
 		rs_pid = pid;
 		/* what MAP_INHERIT_ZERO / MADV_WIPEONFORK would have done */
-		memset(rs, 0, sizeof(*rs));
-		memset(rsx, 0, sizeof(*rsx));
+		a4_forget();
 	}
 }
 
@@ -351,10 +398,7 @@ void
 arc4random_port_wipe(void)
 {
 	pthread_mutex_lock(&arc4random_mtx);
-	if (rs != NULL) {
-		memset(rs, 0, sizeof(*rs));
-		memset(rsx, 0, sizeof(*rsx));
-	}
+	a4_forget();
 	pthread_mutex_unlock(&arc4random_mtx);
 }
 #endif /* ARC4RANDOM_TEST_HOOKS */

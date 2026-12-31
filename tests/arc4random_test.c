@@ -55,6 +55,13 @@
 #endif
 #define EXIT_SKIP	77
 
+static __attribute__((__noreturn__)) void
+skip(const char *why)
+{
+	fprintf(stderr, "skipped: %s\n", why);
+	exit(EXIT_SKIP);
+}
+
 #ifndef MADV_WIPEONFORK
 #define MADV_WIPEONFORK	18
 #endif
@@ -870,7 +877,7 @@ check_fork_in_draw(pid_t (*forker)(void), int in_seed)
 	size_t i;
 
 	if (UNDER_TSAN && !in_seed)
-		exit(EXIT_SKIP);	/* it reports any fork() in a handler */
+		skip("ThreadSanitizer reports any fork() in a signal handler");
 	CHECK(pipe(fds) == 0);
 	mid_forker = forker;
 	mid_len = MID_LEN;
@@ -990,6 +997,156 @@ t_fork_in_seed_nested(void)
 	check_fork_in_draw(fork_and_draw, 1);
 }
 
+/*
+ * A4 FIX (#10): a signal in the middle of clearing the state, whose handler
+ * draws, or makes a child that does.  That puts a new key and new counts there;
+ * then the rest was cleared, the key last: the next draws came from a key of
+ * zeros, or were zeros.
+ */
+void	arc4random_port_when_half_cleared(void (*)(void));
+
+static int
+draws_look_random(void)
+{
+	static const unsigned char zero[32];
+	unsigned char b[1200];
+	size_t i;
+
+	if (arc4random() == 0 && arc4random() == 0)
+		return 0;
+	arc4random_buf(b, sizeof(b));
+	for (i = 0; i + 32 <= sizeof(b); i += 32)
+		if (memcmp(b + i, zero, 32) == 0)
+			return 0;
+	return 1;
+}
+
+static void
+draw_some(void)
+{
+	unsigned char b[16];
+
+	arc4random_buf(b, sizeof(b));
+}
+
+static void
+t_clearing_interrupted(void)
+{
+	pid_t pid;
+
+	(void)arc4random();
+	arc4random_port_when_half_cleared(draw_some);
+	pid = fork();			/* the child handler clears */
+	CHECK(pid >= 0);
+	if (pid == 0)
+		_exit(!draws_look_random());
+	wait_ok(pid);
+}
+
+/*
+ * ... or at the end of a draw that a fork() cut in two: the child notices, and
+ * is just clearing the state when another signal handler makes one more.
+ */
+static volatile pid_t second_child = -1;
+
+static void
+fork_and_draw_again(void)
+{
+	second_child = fork_and_draw();
+}
+
+static pid_t
+fork_to_clear(void)
+{
+	pid_t pid = fork();
+
+	if (pid == 0)
+		arc4random_port_when_half_cleared(fork_and_draw_again);
+	return pid;
+}
+
+static void
+t_fork_while_clearing(void)
+{
+	mid_forker = fork_to_clear;
+	entropy_hook = mid_fork;
+	(void)arc4random();
+	CHECK(mid_child != -1);
+	if (mid_child == 0) {
+		if (second_child == -1)
+			_exit(3);
+		if (second_child != 0)
+			wait_ok(second_child);
+		_exit(!draws_look_random());
+	}
+	wait_ok(mid_child);
+}
+
+/*
+ * A4 FIX (#10): the first draw of all, by PID 1 of a PID namespace, and a
+ * signal handler that makes a child which is PID 1 as well.  There was nothing
+ * yet that the kernel could have wiped, so the child did not notice.
+ */
+static pid_t
+clone_pid1(void)
+{
+	return (pid_t)syscall(SYS_clone, SIGCHLD | CLONE_NEWPID, 0, 0, 0, 0);
+}
+
+static void
+first_draw_as_pid1(void)
+{
+	uint32_t mine[2], childs[2];
+	int fds[2], st;
+
+	if (getpid() != 1 || pipe(fds) != 0)
+		_exit(PID1_ERROR);
+	mid_forker = clone_pid1;
+	entropy_hook = mid_fork;
+	mine[0] = arc4random();
+	mine[1] = arc4random();
+	if (mid_child == 0) {
+		if (getpid() != 1)
+			_exit(PID1_NOT_PID1);
+		_exit(write(fds[1], mine, sizeof(mine)) != sizeof(mine));
+	}
+	if (mid_child < 0)
+		_exit(PID1_NO_NS);
+	if (read(fds[0], childs, sizeof(childs)) != sizeof(childs) ||
+	    waitpid(mid_child, &st, 0) != mid_child || st != 0)
+		_exit(PID1_ERROR);
+	_exit(memcmp(mine, childs, sizeof(mine)) == 0 ? PID1_RETURNED : 0);
+}
+
+static void
+t_first_draw_pid1(void)
+{
+	pid_t pid, p1;
+	int st;
+
+	pid = fork();
+	CHECK(pid >= 0);
+	if (pid == 0) {
+		if (unshare(CLONE_NEWUSER | CLONE_NEWPID) != 0)
+			_exit(PID1_NO_NS);
+		p1 = fork();
+		if (p1 == 0)
+			first_draw_as_pid1();
+		if (p1 < 0 || waitpid(p1, &st, 0) != p1 || !WIFEXITED(st))
+			_exit(PID1_ERROR);
+		_exit(WEXITSTATUS(st));
+	}
+	CHECK(waitpid(pid, &st, 0) == pid);
+	CHECK(WIFEXITED(st));
+	if (WEXITSTATUS(st) == PID1_NO_NS)
+		skip("no new PID namespace can be made here");
+	if (WEXITSTATUS(st) == PID1_RETURNED &&
+	    (arc4random(), arc4random_port_wipeonfork()) == 0)
+		skip("only the process ID tells, in a build or on a kernel "
+		    "without the wipe (documented)");
+	CHECK(WEXITSTATUS(st) == 0);
+}
+
 /* 1 if the byte cannot be read */
 static int
 unreadable(const volatile void *p)
@@ -1056,6 +1213,32 @@ t_state_spoiled_buf(void)
 }
 
 /*
+ * A4 FIX (#10): 40 bytes of each buffer are the next key, so more than the
+ * rest cannot be left; and no more than 2 MiB can be left until a new seed.
+ */
+static void
+t_state_spoiled_little(void)
+{
+	struct rs_view *rs;
+
+	(void)arc4random();
+	rs = arc4random_port_rs();
+	rs->have = sizeof(((struct rsx_view *)0)->buf) - 32;
+	(void)arc4random();
+}
+
+static void
+t_state_spoiled_count(void)
+{
+	struct rs_view *rs;
+
+	(void)arc4random();
+	rs = arc4random_port_rs();
+	rs->count = (size_t)1 << 40;
+	(void)arc4random();
+}
+
+/*
  * A4 FIX (#7): the generator left its key on the stack, below its caller's
  * frame.  Look for it there after every draw that changed the key.
  */
@@ -1094,7 +1277,7 @@ t_no_key_on_stack(void)
 	int i, j, k, w, found = 0;
 
 	if (SANITIZED)
-		exit(EXIT_SKIP);	/* it reads below the stack pointer */
+		skip("it reads below the stack pointer, which a sanitizer forbids");
 	(void)arc4random();
 	for (i = 0; i < 20; i++) {
 		if (i % 5 == 0)		/* a new seed, too */
@@ -1148,9 +1331,14 @@ static const struct test {
 	{ "fork_in_draw",	t_fork_in_draw,		0 },
 	{ "fork_in_draw_raw",	t_fork_in_draw_raw,	0 },
 	{ "fork_in_draw_nested", t_fork_in_draw_nested,	0 },
+	{ "clearing_interrupted", t_clearing_interrupted, 0 },
+	{ "fork_while_clearing", t_fork_while_clearing,	0 },
+	{ "first_draw_pid1",	t_first_draw_pid1,	0 },
 	{ "state_guarded",	t_state_guarded,	0 },
 	{ "state_spoiled",	t_state_spoiled,	SIGKILL },
 	{ "state_spoiled_buf",	t_state_spoiled_buf,	SIGKILL },
+	{ "state_spoiled_little", t_state_spoiled_little, SIGKILL },
+	{ "state_spoiled_count", t_state_spoiled_count,	SIGKILL },
 	{ "no_key_on_stack",	t_no_key_on_stack,	0 },
 	{ "entropy_fail",	t_entropy_fail,		SIGKILL },
 	{ "entropy_fail_pid1",	t_entropy_fail_pid1,	0 },
@@ -1208,7 +1396,7 @@ main(int argc, char *argv[])
 		int ok = run(&tests[i], "/proc/self/exe");
 
 		printf("%s%-24s %s\n", label ? label : "", tests[i].name,
-		    ok == 2 ? "skipped (not under a sanitizer)" :
+		    ok == 2 ? "skipped (reason above)" :
 		    ok ? "ok" : "FAIL");
 		if (!ok)
 			failures++;
