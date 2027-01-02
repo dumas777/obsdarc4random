@@ -121,6 +121,15 @@ Tests only, at a50f1e1 (the code up to #12), on the same Chromebook (Linux 7.2, 
 - `state_stored_last` (#11) and `entropy_fail_raw_child` (#12) passed 25 more times in each build. Broken on purpose, both were caught: with the two stores swapped in all four builds, with `raise()` in the two with musl (glibc's `raise()` does not have the flaw). Without the barrier of #11, gcc stored them the wrong way round with glibc at `-O2`, `-O3` and `-Os`, and with musl at `-O3` and `-Os`; clang never did.
 - The chroots allow no new PID namespace, so the suite, linked statically, also ran outside them, in all four builds, with and without the kernel's wipe: `entropy_fail_pid1` (#4) and `first_draw_pid1` (#10) passed, the latter with the wipe only (without it, it skips: see the residual risks).
 
+## Runs of 2027-01-02 (amd64)
+
+Tests only, at a50f1e1 (the code up to #12), on Debian 13 x86_64 (Linux 6.12, glibc 2.41, gcc 14.2, clang 19.1), gcc and clang each. Everything passed.
+
+- `make gnu-test` and `make llvm-test`; `make sanitize` and `make tsan` with clang.
+- The fuzzers found nothing: the built-in driver under ASan+UBSan for 30 s, and with clang libFuzzer for 60 s and its MemorySanitizer build for 30 s.
+- `first_draw_pid1` (#10) skipped in the build without the wipe, as it should (see the residual risks).
+- Not on FreeBSD: the library is for Linux only and stops with `#error` elsewhere, where libc has arc4random of its own.
+
 ## Methods
 
 - **Manual review** of all compiled code.
