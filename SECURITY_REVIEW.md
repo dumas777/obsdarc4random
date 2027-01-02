@@ -112,6 +112,15 @@ Tests only, with the final code (up to #12), gcc and clang each: `make test` wit
 - aarch64 with 64 KiB pages (Ubuntu 26.04, Linux 7.0, glibc 2.43, gcc 15.2, clang 21.1) and with 16 KiB pages (Debian 13, Linux 6.12, glibc 2.41, gcc 14.2, clang 19.1), in VMs, each also with Alpine 3.25 (musl 1.2.6, gcc 15.2, clang 23.1) in a chroot: everything passed, `state_stored_last` (#11) and `entropy_fail_raw_child` (#12) 25 more times in each of the eight builds. Broken on purpose, both were caught: with the two stores swapped in all eight builds, with `raise()` in the four with musl. Without the barrier of #11 gcc stored them the wrong way round with 64 KiB pages too (glibc `-O2` and `-Os`, musl `-O3` and `-Os`), and with 16 KiB (`-O3` and `-Os`, both). With 16 KiB pages these kernels have 47-bit addresses, which ThreadSanitizer supports only since clang 24: `make tsan` ran there with clang 24 and glibc only.
 - `entropy_fail_pid1` ran on the T1040 board with glibc, and passed. In the chroots (musl on that board, both on the Chromebook) no new PID namespace can be made, and it skips.
 
+## Runs of 2027-01-02 (aarch64)
+
+Tests only, at a50f1e1 (the code up to #12), on the same Chromebook (Linux 7.2, 4K pages), in Debian sid (glibc 2.44, gcc 16.2, clang 23.1.8 + lld) and Alpine 3.25 (musl 1.2.6, gcc 15.2, clang 23.1.6 + lld), gcc and clang each. Everything passed.
+
+- `make test` with `-O2`, `-O3` and `-Os` in all four builds; `make sanitize` and `make tsan` in all but musl with gcc, which has no sanitizer runtimes.
+- The fuzzers found nothing, 60 s for each run: the built-in driver under ASan+UBSan (with musl and gcc under trapping UBSan), and with clang libFuzzer with ASan+UBSan and with MemorySanitizer. libFuzzer's own 56 bytes on Alpine were suppressed by name again.
+- `state_stored_last` (#11) and `entropy_fail_raw_child` (#12) passed 25 more times in each build. Broken on purpose, both were caught: with the two stores swapped in all four builds, with `raise()` in the two with musl (glibc's `raise()` does not have the flaw). Without the barrier of #11, gcc stored them the wrong way round with glibc at `-O2`, `-O3` and `-Os`, and with musl at `-O3` and `-Os`; clang never did.
+- The chroots allow no new PID namespace, so the suite, linked statically, also ran outside them, in all four builds, with and without the kernel's wipe: `entropy_fail_pid1` (#4) and `first_draw_pid1` (#10) passed, the latter with the wipe only (without it, it skips: see the residual risks).
+
 ## Methods
 
 - **Manual review** of all compiled code.
